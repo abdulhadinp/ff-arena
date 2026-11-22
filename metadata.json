@@ -1,0 +1,6 @@
+{
+  "name": "FF Arena",
+  "description": "Mobile-first Free Fire esports tournament platform for Nepal featuring NPR wallet payouts, squad rosters, live room reveals, and anti-cheat admin moderation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

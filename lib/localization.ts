@@ -1,0 +1,191 @@
+import type { LanguageCode, PaymentProvider, RegionCode } from './types';
+
+export interface RegionConfig {
+  code: RegionCode;
+  name: string;
+  currencyCode: 'NPR' | 'BDT';
+  currencySymbol: string;
+  dialCode: string;
+  phonePlaceholder: string;
+  phoneRegex: RegExp;
+  paymentProviders: {
+    id: PaymentProvider;
+    name: string;
+    shortLabel: string;
+    endpoint: string;
+    accentHex: string;
+    qrAccountLabel: string;
+    qrMerchantId: string;
+    minDeposit: number;
+    minWithdrawal: number;
+  }[];
+  exchangeRateFromNPR: number;
+}
+
+export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
+  NP: {
+    code: 'NP',
+    name: 'Nepal',
+    currencyCode: 'NPR',
+    currencySymbol: 'रू',
+    dialCode: '+977',
+    phonePlaceholder: '+977 9841234567',
+    phoneRegex: /^(\+977|977)?\s?9[678]\d{8}$/,
+    exchangeRateFromNPR: 1,
+    paymentProviders: [
+      {
+        id: 'ESEWA',
+        name: 'eSewa',
+        shortLabel: 'eSewa Wallet',
+        endpoint: '/api/payments/esewa',
+        accentHex: '#60BB46',
+        qrAccountLabel: 'FF Arena Nepal (eSewa Merchant)',
+        qrMerchantId: '9801122334',
+        minDeposit: 50,
+        minWithdrawal: 200,
+      },
+      {
+        id: 'KHALTI',
+        name: 'Khalti',
+        shortLabel: 'Khalti Digital',
+        endpoint: '/api/payments/khalti',
+        accentHex: '#5C2D91',
+        qrAccountLabel: 'FF Arena Esports Pvt. Ltd.',
+        qrMerchantId: 'khalti@ffarena.np',
+        minDeposit: 50,
+        minWithdrawal: 200,
+      },
+      {
+        id: 'FONEPAY',
+        name: 'Fonepay',
+        shortLabel: 'Fonepay / Bank QR',
+        endpoint: '/api/payments/fonepay',
+        accentHex: '#D92D20',
+        qrAccountLabel: 'FF Arena Nepal — Nabil Bank QR',
+        qrMerchantId: 'FP-NP-8841209',
+        minDeposit: 100,
+        minWithdrawal: 500,
+      },
+    ],
+  },
+  BD: {
+    code: 'BD',
+    name: 'Bangladesh',
+    currencyCode: 'BDT',
+    currencySymbol: '৳',
+    dialCode: '+880',
+    phonePlaceholder: '+880 1712345678',
+    phoneRegex: /^(\+880|880)?\s?1[3-9]\d{8}$/,
+    exchangeRateFromNPR: 0.9,
+    paymentProviders: [
+      {
+        id: 'BKASH',
+        name: 'bKash',
+        shortLabel: 'bKash Merchant',
+        endpoint: '/api/payments/esewa',
+        accentHex: '#E2136E',
+        qrAccountLabel: 'FF Arena BD (bKash)',
+        qrMerchantId: '01700112233',
+        minDeposit: 50,
+        minWithdrawal: 200,
+      },
+      {
+        id: 'NAGAD',
+        name: 'Nagad',
+        shortLabel: 'Nagad Pay',
+        endpoint: '/api/payments/khalti',
+        accentHex: '#F26522',
+        qrAccountLabel: 'FF Arena BD (Nagad)',
+        qrMerchantId: '01800445566',
+        minDeposit: 50,
+        minWithdrawal: 200,
+      },
+    ],
+  },
+};
+
+export function formatCurrency(amountInNpr: number, region: RegionCode = 'NP'): string {
+  const cfg = REGION_CONFIGS[region];
+  const converted = Math.round(amountInNpr * cfg.exchangeRateFromNPR);
+  return `${cfg.currencySymbol} ${converted.toLocaleString('en-IN')}`;
+}
+
+export function validatePhoneForRegion(phone: string, region: RegionCode = 'NP'): boolean {
+  const cleaned = phone.replace(/[\s-]/g, '');
+  return REGION_CONFIGS[region].phoneRegex.test(cleaned);
+}
+
+export function normalizePhoneForRegion(phone: string, region: RegionCode = 'NP'): string {
+  const digits = phone.replace(/[^\d]/g, '');
+  if (region === 'NP') {
+    const local = digits.startsWith('977') ? digits.slice(3) : digits;
+    return `+977${local}`;
+  }
+  const local = digits.startsWith('880') ? digits.slice(3) : digits;
+  return `+880${local}`;
+}
+
+export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
+  en: {
+    brand: 'FF Arena',
+    navLobby: 'Lobby',
+    navMyMatches: 'My Matches',
+    navTeams: 'Teams',
+    navWallet: 'Wallet',
+    navProfile: 'Profile',
+    navAdmin: 'Admin',
+    signIn: 'Sign In',
+    joinMatch: 'Join Match',
+    prizePool: 'Prize Pool',
+    entryFee: 'Entry Fee',
+    perKill: 'Per Kill',
+    slotsFilled: 'Slots',
+    freeEntry: 'Free',
+    depositBalance: 'Deposit Balance',
+    winningBalance: 'Winning Balance',
+    addMoney: 'Add Money',
+    withdraw: 'Withdraw',
+    roomVault: 'Room ID & Password',
+    upcoming: 'Upcoming',
+    live: 'Live',
+    completed: 'Completed',
+    allModes: 'All Modes',
+    battleRoyale: 'Battle Royale',
+    clashSquad: 'Clash Squad',
+    heroTitle: 'Nepal Free Fire Championship Lobby',
+    heroSubtitle: 'Verified custom rooms, instant NPR prize settlements via eSewa, Khalti & Fonepay, and strict anti-cheat moderation.',
+  },
+  ne: {
+    brand: 'FF Arena',
+    navLobby: 'लबी',
+    navMyMatches: 'मेरो म्याच',
+    navTeams: 'टिमहरू',
+    navWallet: 'वालेट',
+    navProfile: 'प्रोफाइल',
+    navAdmin: 'एडमिन',
+    signIn: 'साइन इन',
+    joinMatch: 'म्याचमा जोडिनुहोस्',
+    prizePool: 'पुरस्कार राशी',
+    entryFee: 'प्रवेश शुल्क',
+    perKill: 'प्रति किल',
+    slotsFilled: 'स्लट',
+    freeEntry: 'निःशुल्क',
+    depositBalance: 'डिपोजिट ब्यालेन्स',
+    winningBalance: 'विजयी ब्यालेन्स',
+    addMoney: 'रकम थप्नुहोस्',
+    withdraw: 'रकम निकाल्नुहोस्',
+    roomVault: 'रुम आईडी र पासवर्ड',
+    upcoming: 'आगामी',
+    live: 'लाइभ',
+    completed: 'सम्पन्न',
+    allModes: 'सबै मोड',
+    battleRoyale: 'ब्याटल रोयाल',
+    clashSquad: 'क्ल्यास स्क्वाड',
+    heroTitle: 'नेपाल फ्री फायर च्याम्पियनशिप लबी',
+    heroSubtitle: 'प्रमाणित कस्टम रुम, इसेवा, खल्ती र फोनपे मार्फत तुरुन्तै रू पुरस्कार भुक्तानी र कडा एन्टी-चिट निगरानी।',
+  },
+};
+
+export function t(lang: LanguageCode, key: string): string {
+  return TRANSLATIONS[lang]?.[key] ?? TRANSLATIONS.en[key] ?? key;
+}
