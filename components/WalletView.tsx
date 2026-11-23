@@ -10,6 +10,9 @@ import {
   Clock,
   XCircle,
   Wallet as WalletIcon,
+  Copy,
+  Check,
+  ShieldCheck,
 } from 'lucide-react';
 import { useArena } from './ArenaProvider';
 import { formatCurrency, REGION_CONFIGS } from '@/lib/localization';
@@ -24,10 +27,11 @@ export function WalletView() {
   const [actionTab, setActionTab] = useState<'deposit' | 'withdraw'>('deposit');
   const [selectedProvider, setSelectedProvider] = useState<PaymentProvider>(providers[0].id);
   const [depositAmount, setDepositAmount] = useState<string>('500');
-  const [depositMode, setDepositMode] = useState<'GATEWAY' | 'MANUAL_QR'>('GATEWAY');
   const [manualRefId, setManualRefId] = useState('');
-  const [gatewayNotice, setGatewayNotice] = useState('');
+  const [senderNote, setSenderNote] = useState('');
+  const [depositNotice, setDepositNotice] = useState('');
   const [depositBusy, setDepositBusy] = useState(false);
+  const [copiedTransferId, setCopiedTransferId] = useState(false);
 
   const [withdrawAmount, setWithdrawAmount] = useState<string>('500');
   const [withdrawProvider, setWithdrawProvider] = useState<PaymentProvider>(providers[0].id);
@@ -46,13 +50,23 @@ export function WalletView() {
       .filter((tx) => ledgerFilter === 'ALL' || tx.type === ledgerFilter);
   }, [ledger, profile.uid, ledgerFilter]);
 
+  async function handleCopyTransferId() {
+    try {
+      await navigator.clipboard.writeText(activeProviderConfig.qrMerchantId);
+      setCopiedTransferId(true);
+      setTimeout(() => setCopiedTransferId(false), 1800);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
+  }
+
   async function handleDepositSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setGatewayNotice('');
+    setDepositNotice('');
     const numAmount = Number(depositAmount);
     if (!Number.isFinite(numAmount) || numAmount < activeProviderConfig.minDeposit) {
-      setGatewayNotice(
-        `Minimum deposit for ${activeProviderConfig.name} is ${formatCurrency(activeProviderConfig.minDeposit, profile.region)}.`
+      setDepositNotice(
+        `Minimum top-up for ${activeProviderConfig.name} is ${formatCurrency(activeProviderConfig.minDeposit, profile.region)}.`
       );
       return;
     }
@@ -62,22 +76,18 @@ export function WalletView() {
       const res = await submitDeposit({
         amount: numAmount,
         provider: activeProviderConfig.id,
-        mode: depositMode,
-        referenceId: depositMode === 'MANUAL_QR' ? manualRefId : undefined,
+        referenceId: manualRefId,
+        senderNote,
       });
 
       if (!res.ok) {
-        setGatewayNotice(res.message);
+        setDepositNotice(res.message);
         return;
       }
 
-      if (res.fallbackToManualQr) {
-        setDepositMode('MANUAL_QR');
-        setGatewayNotice(res.message);
-      } else {
-        setManualRefId('');
-        setGatewayNotice(res.message);
-      }
+      setManualRefId('');
+      setSenderNote('');
+      setDepositNotice(res.message);
     } finally {
       setDepositBusy(false);
     }
@@ -115,7 +125,7 @@ export function WalletView() {
           Arena Wallet
         </h1>
         <p className="text-xs text-zinc-400 mt-0.5">
-          Two-bucket {regionCfg.currencyCode} balance secured by immutable Firestore ledger checks.
+          Two-bucket {regionCfg.currencyCode} balance with manual admin verification and an immutable ledger.
         </p>
       </div>
 
@@ -128,7 +138,7 @@ export function WalletView() {
               {formatCurrency(profile.depositBalance, profile.region)}
             </p>
             <p className="text-[11px] text-zinc-500">
-              Usable for Battle Royale & Clash Squad entry fees
+              Credited once an admin verifies your transfer reference ID
             </p>
           </div>
           <div className="w-12 h-12 rounded-xl bg-orange-500/10 border border-orange-500/25 flex items-center justify-center text-orange-400 shrink-0">
@@ -143,7 +153,7 @@ export function WalletView() {
               {formatCurrency(profile.winningBalance, profile.region)}
             </p>
             <p className="text-[11px] text-zinc-500">
-              Withdraw directly to eSewa, Khalti, or Bank / Fonepay QR
+              Admin-approved manual payouts to eSewa, Khalti, or Bank / Fonepay
             </p>
           </div>
           <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-amber-400 shrink-0">
@@ -152,7 +162,7 @@ export function WalletView() {
         </div>
       </div>
 
-      {/* Deposit & Withdraw Action Workspace */}
+      {/* Manual Approval Top-Up & Withdraw Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#111318] p-6 space-y-5">
           <div className="grid grid-cols-2 p-1 rounded-xl bg-[#0b0d12] border border-white/[0.06]">
@@ -165,7 +175,7 @@ export function WalletView() {
                   : 'text-zinc-400 hover:text-zinc-100'
               }`}
             >
-              Add Money
+              Top-Up (Manual Approval)
             </button>
             <button
               type="button"
@@ -182,10 +192,10 @@ export function WalletView() {
 
           {actionTab === 'deposit' ? (
             <form onSubmit={handleDepositSubmit} className="space-y-4">
-              {/* Payment Provider Selector */}
+              {/* Transfer Channel Selector */}
               <div className="space-y-2">
                 <p className="text-xs text-zinc-400">
-                  Select {regionCfg.name} Payment Gateway
+                  1. Choose {regionCfg.name} Transfer Channel
                 </p>
                 <div className="grid grid-cols-3 gap-2">
                   {providers.map((prov) => {
@@ -196,7 +206,7 @@ export function WalletView() {
                         type="button"
                         onClick={() => {
                           setSelectedProvider(prov.id);
-                          setGatewayNotice('');
+                          setDepositNotice('');
                         }}
                         className={`min-h-[44px] px-2 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
                           active
@@ -214,7 +224,7 @@ export function WalletView() {
               {/* Amount Input + Quick Chips */}
               <div className="space-y-2">
                 <label htmlFor="deposit-amount" className="block text-xs text-zinc-400">
-                  Deposit Amount ({regionCfg.currencyCode})
+                  2. Top-Up Amount ({regionCfg.currencyCode})
                 </label>
                 <input
                   id="deposit-amount"
@@ -240,70 +250,86 @@ export function WalletView() {
                 </div>
               </div>
 
-              {/* Flow Mode Switch */}
-              <div className="flex items-center justify-between text-xs pt-1">
-                <span className="text-zinc-400">Verification Method</span>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setDepositMode('GATEWAY')}
-                    className={`cursor-pointer ${
-                      depositMode === 'GATEWAY' ? 'text-orange-400 font-semibold' : 'text-zinc-500'
-                    }`}
-                  >
-                    Instant API
-                  </button>
-                  <span className="text-zinc-700">/</span>
-                  <button
-                    type="button"
-                    onClick={() => setDepositMode('MANUAL_QR')}
-                    className={`cursor-pointer ${
-                      depositMode === 'MANUAL_QR' ? 'text-orange-400 font-semibold' : 'text-zinc-500'
-                    }`}
-                  >
-                    Manual QR + Ref ID
-                  </button>
+              {/* Official QR / Transfer ID & Reference Submission */}
+              <div className="p-4 rounded-xl bg-[#0b0d12] border border-white/[0.08] space-y-3.5">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-16 h-16 rounded-xl bg-zinc-50 p-2 flex items-center justify-center shrink-0">
+                    <QrCode className="w-12 h-12 text-zinc-950" />
+                  </div>
+                  <div className="text-xs space-y-1 min-w-0 flex-1">
+                    <p className="font-semibold text-zinc-100">
+                      {activeProviderConfig.qrAccountLabel}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono-tabular text-amber-400 truncate">
+                        {activeProviderConfig.qrMerchantId}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCopyTransferId}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 cursor-pointer shrink-0"
+                      >
+                        {copiedTransferId ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-zinc-500 leading-relaxed">
+                      Send {formatCurrency(Number(depositAmount) || 0, profile.region)} via{' '}
+                      {activeProviderConfig.name}, then paste your receipt Reference ID below for
+                      admin verification.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="manual-ref-id" className="block text-[11px] text-zinc-400 mb-1">
+                    3. Transaction Reference / Receipt ID *
+                  </label>
+                  <input
+                    id="manual-ref-id"
+                    type="text"
+                    required
+                    value={manualRefId}
+                    onChange={(e) => setManualRefId(e.target.value)}
+                    placeholder="e.g. ESW-90481203 or KHL-883910"
+                    className="w-full min-h-[42px] px-3 rounded-lg bg-[#111318] border border-white/10 font-mono-tabular text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="sender-note" className="block text-[11px] text-zinc-400 mb-1">
+                    Sender Account / Mobile (Optional)
+                  </label>
+                  <input
+                    id="sender-note"
+                    type="text"
+                    value={senderNote}
+                    onChange={(e) => setSenderNote(e.target.value)}
+                    placeholder="e.g. Sent from 9841234567"
+                    className="w-full min-h-[40px] px-3 rounded-lg bg-[#111318] border border-white/10 text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
+                  />
                 </div>
               </div>
 
-              {depositMode === 'MANUAL_QR' && (
-                <div className="p-4 rounded-xl bg-[#0b0d12] border border-white/[0.08] space-y-3">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-16 h-16 rounded-xl bg-zinc-50 p-2 flex items-center justify-center shrink-0">
-                      <QrCode className="w-12 h-12 text-zinc-950" />
-                    </div>
-                    <div className="text-xs space-y-0.5">
-                      <p className="font-semibold text-zinc-100">
-                        {activeProviderConfig.qrAccountLabel}
-                      </p>
-                      <p className="font-mono-tabular text-amber-400">
-                        ID: {activeProviderConfig.qrMerchantId}
-                      </p>
-                      <p className="text-zinc-500">
-                        Scan QR or transfer, then enter your receipt Reference ID below.
-                      </p>
-                    </div>
-                  </div>
-                  <div>
-                    <label htmlFor="manual-ref-id" className="block text-[11px] text-zinc-400 mb-1">
-                      Transaction Reference ID
-                    </label>
-                    <input
-                      id="manual-ref-id"
-                      type="text"
-                      required
-                      value={manualRefId}
-                      onChange={(e) => setManualRefId(e.target.value)}
-                      placeholder="e.g. ESW-90481203 or KHL-883910"
-                      className="w-full min-h-[42px] px-3 rounded-lg bg-[#111318] border border-white/10 font-mono-tabular text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
-                    />
-                  </div>
-                </div>
-              )}
+              <div className="flex items-start gap-2 text-[11px] text-zinc-400">
+                <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Manual Approval Queue: Your request stays <strong className="text-amber-300">PENDING</strong> until an admin confirms the transfer and credits your Deposit Balance.
+                </span>
+              </div>
 
-              {gatewayNotice && (
+              {depositNotice && (
                 <p className="text-xs text-amber-200 bg-amber-950/35 border border-amber-500/30 rounded-xl px-3.5 py-2.5 leading-relaxed">
-                  {gatewayNotice}
+                  {depositNotice}
                 </p>
               )}
 
@@ -313,10 +339,8 @@ export function WalletView() {
                 className="w-full min-h-[46px] rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm transition-colors cursor-pointer"
               >
                 {depositBusy
-                  ? 'Processing...'
-                  : depositMode === 'MANUAL_QR'
-                    ? `Submit ${activeProviderConfig.name} QR Reference`
-                    : `Pay via ${activeProviderConfig.name}`}
+                  ? 'Submitting...'
+                  : `Submit ${activeProviderConfig.name} Top-Up for Approval`}
               </button>
             </form>
           ) : (
@@ -370,9 +394,16 @@ export function WalletView() {
                   required
                   value={withdrawDestination}
                   onChange={(e) => setWithdrawDestination(e.target.value)}
-                  placeholder="e.g. eSewa 9841234567 or Nabil Bank A/C"
+                  placeholder="e.g. eSewa 9841234567 (Aarav Gurung)"
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0b0d12] border border-white/10 text-xs text-zinc-100 focus:outline-none focus:border-orange-500"
                 />
+              </div>
+
+              <div className="flex items-start gap-2 text-[11px] text-zinc-400">
+                <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Requested winnings are reserved while an admin processes your manual payout. Rejected payouts are refunded automatically.
+                </span>
               </div>
 
               {withdrawError && (
@@ -386,7 +417,7 @@ export function WalletView() {
                 disabled={withdrawBusy}
                 className="w-full min-h-[46px] rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm transition-colors cursor-pointer"
               >
-                {withdrawBusy ? 'Submitting Payout...' : 'Request Withdrawal'}
+                {withdrawBusy ? 'Submitting Payout...' : 'Request Withdrawal for Approval'}
               </button>
             </form>
           )}
@@ -407,7 +438,7 @@ export function WalletView() {
               className="min-h-[38px] px-3 rounded-lg bg-[#0b0d12] border border-white/[0.08] text-xs text-zinc-200 focus:outline-none focus:border-orange-500"
             >
               <option value="ALL">All Activity</option>
-              <option value="DEPOSIT">Deposits</option>
+              <option value="DEPOSIT">Top-Ups</option>
               <option value="ENTRY_FEE">Entry Fees</option>
               <option value="PRIZE_CREDIT">Prizes</option>
               <option value="REFUND">Refunds</option>

@@ -248,7 +248,7 @@ export function AppShell({ activeTab, onTabChange, children }: AppShellProps) {
         ))}
       </div>
 
-      {/* Firebase Authentication Modal (Google, Apple, Email/Password) */}
+      {/* Supabase Authentication Modal (Google, Apple, Email/Password) */}
       {authModalOpen && (
         <div
           role="dialog"
@@ -266,7 +266,7 @@ export function AppShell({ activeTab, onTabChange, children }: AppShellProps) {
                   {authMode === 'login' ? 'Sign In to FF Arena' : 'Create FF Arena Account'}
                 </h2>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Sync your Free Fire UID, saved squads, and NPR wallet via Firebase.
+                  Sync your Free Fire UID, saved squads, and NPR wallet securely.
                 </p>
               </div>
               <button
@@ -314,7 +314,7 @@ export function AppShell({ activeTab, onTabChange, children }: AppShellProps) {
                     setAuthError(
                       err instanceof Error
                         ? err.message
-                        : 'Enable Apple Sign-In in Firebase Console.'
+                        : 'Enable Apple Sign-In in your Supabase Dashboard.'
                     );
                   } finally {
                     setAuthBusy(false);

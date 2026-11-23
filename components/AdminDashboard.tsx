@@ -62,7 +62,7 @@ export function AdminDashboard() {
     effectiveRole,
     demoAdminEnabled,
     setDemoAdminEnabled,
-    isLiveFirebase,
+    isLiveBackend,
     profile,
     tournaments,
     standingsByTournament,
@@ -76,7 +76,7 @@ export function AdminDashboard() {
     adminSubmitResultsAndDistribute,
     adminReviewWalletTx,
     adminModerateUser,
-    adminSeedFirestoreDemo,
+    adminSeedDemoData,
     pushToast,
   } = useArena();
 
@@ -304,9 +304,9 @@ export function AdminDashboard() {
           </div>
 
           <p className="text-xs text-zinc-400 leading-relaxed">
-            Sign in with your authorized Firebase Admin account on the lobby page, or activate the
-            toggleable Demo Admin Preview below to inspect tournament operations, payment queues,
-            anti-cheat moderation, and analytics.
+            Sign in with your authorized Supabase Admin account on the lobby page, or activate the
+            toggleable Demo Admin Preview below to inspect tournament operations, payment approval
+            queues, anti-cheat moderation, and analytics.
           </p>
 
           <div className="flex flex-col gap-2.5">
@@ -407,19 +407,19 @@ export function AdminDashboard() {
           <p className="text-xs text-zinc-400">
             Role: <strong className="text-amber-400 font-mono-tabular">{effectiveRole}</strong>
             <span className="mx-2">·</span>
-            {demoAdminEnabled && !isLiveFirebase
+            {demoAdminEnabled && !isLiveBackend
               ? 'Demo Admin Preview Mode'
-              : 'Live Firestore RBAC Session'}
+              : 'Live Supabase RBAC Session'}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            {isLiveFirebase && (
+            {isLiveBackend && (
               <button
                 type="button"
-                onClick={adminSeedFirestoreDemo}
+                onClick={adminSeedDemoData}
                 className="min-h-[38px] px-3 rounded-lg bg-[#171a21] hover:bg-[#1f232d] border border-white/10 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Database className="w-3.5 h-3.5 text-orange-400" />
-                Seed Demo Tournaments to Firestore
+                Seed Demo Tournaments to Supabase
               </button>
             )}
             {demoAdminEnabled && (

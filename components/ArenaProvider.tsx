@@ -1,37 +1,18 @@
 'use client';
 
 import React, { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
-  collection,
-  doc,
-  getDoc,
-  onSnapshot,
-  orderBy,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  where,
-  writeBatch,
-  Timestamp,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
+  getSupabaseClient,
+  isSupabaseConfigured,
   BOOTSTRAPPED_ADMIN_EMAIL,
-  handleFirestoreError,
-  OperationType,
   requestWebPushOptIn,
   signInWithApple,
   signInWithEmail,
   signInWithGoogle,
   registerWithEmail,
   signOutUser,
-  testFirestoreConnection,
-} from '@/lib/firebase';
+  type SupabaseAuthUser,
+} from '@/lib/supabase';
 import type {
   AccountStatus,
   LanguageCode,
@@ -43,10 +24,8 @@ import type {
   RegionCode,
   RosterMember,
   RosterPreset,
-  TeamSize,
   Tournament,
   TournamentRegistration,
-  TournamentRoomSecret,
   TournamentStanding,
   UserProfile,
   UserRole,
@@ -80,9 +59,9 @@ export interface ToastMessage {
 }
 
 interface ArenaContextValue {
-  authUser: User | null;
+  authUser: SupabaseAuthUser | null;
   authReady: boolean;
-  isLiveFirebase: boolean;
+  isLiveBackend: boolean;
   demoAdminEnabled: boolean;
   setDemoAdminEnabled: (enabled: boolean) => void;
   effectiveRole: UserRole;
@@ -140,13 +119,13 @@ interface ArenaContextValue {
   markNotificationRead: (notificationId: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
 
-  // Wallet
+  // Wallet (Manual Admin Approval System)
   submitDeposit: (input: {
     amount: number;
     provider: PaymentProvider;
-    mode: 'GATEWAY' | 'MANUAL_QR';
-    referenceId?: string;
-  }) => Promise<{ ok: boolean; message: string; fallbackToManualQr?: boolean; checkoutUrl?: string }>;
+    referenceId: string;
+    senderNote?: string;
+  }) => Promise<{ ok: boolean; message: string }>;
   requestWithdrawal: (input: {
     amount: number;
     provider: PaymentProvider;
@@ -173,23 +152,101 @@ interface ArenaContextValue {
     reason: string;
     durationHours?: number;
   }) => Promise<void>;
-  adminSeedFirestoreDemo: () => Promise<void>;
+  adminSeedDemoData: () => Promise<void>;
 }
 
 const ArenaContext = createContext<ArenaContextValue | null>(null);
 
-function tsToIso(val: unknown): string {
-  if (!val) return new Date().toISOString();
-  if (val instanceof Timestamp) return val.toDate().toISOString();
-  if (typeof val === 'string') return val;
-  if (typeof val === 'object' && val !== null && 'seconds' in val) {
-    return new Date((val as { seconds: number }).seconds * 1000).toISOString();
-  }
-  return new Date().toISOString();
+function mapProfileRow(row: Record<string, unknown>): UserProfile {
+  return {
+    uid: String(row.id),
+    fullName: String(row.full_name || 'FF Arena Player'),
+    email: String(row.email || ''),
+    phone: String(row.phone || ''),
+    ffUid: String(row.ff_uid || ''),
+    ign: String(row.ign || ''),
+    avatarUrl: String(row.avatar_url || '/images/avatar-pro.jpg'),
+    profileComplete: Boolean(row.profile_complete),
+    accountStatus: (row.account_status as AccountStatus) || 'ACTIVE',
+    statusReason: row.status_reason ? String(row.status_reason) : undefined,
+    suspensionExpiresAt: row.suspension_expires_at ? String(row.suspension_expires_at) : undefined,
+    role: (row.role as UserRole) || 'PLAYER',
+    depositBalance: Number(row.deposit_balance ?? 0),
+    winningBalance: Number(row.winning_balance ?? 0),
+    matchesPlayed: Number(row.matches_played ?? 0),
+    totalKills: Number(row.total_kills ?? 0),
+    booyahs: Number(row.booyahs ?? 0),
+    totalEarnings: Number(row.total_earnings ?? 0),
+    region: (row.region as RegionCode) || 'NP',
+    language: (row.language as LanguageCode) || 'en',
+    fcmEnabled: Boolean(row.fcm_enabled),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+function mapTournamentRow(
+  row: Record<string, unknown>,
+  secret?: Record<string, unknown> | null
+): Tournament {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    bannerUrl: String(row.banner_url || '/images/hero-bermuda.jpg'),
+    mode: row.mode as Tournament['mode'],
+    teamSize: row.team_size as Tournament['teamSize'],
+    entryType: row.entry_type as Tournament['entryType'],
+    map: row.map as Tournament['map'],
+    status: row.status as Tournament['status'],
+    region: (row.region as RegionCode) || 'NP',
+    entryFee: Number(row.entry_fee ?? 0),
+    prizePool: Number(row.prize_pool ?? 0),
+    perKillReward: Number(row.per_kill_reward ?? 0),
+    prizeFirst: Number(row.prize_first ?? 0),
+    prizeSecond: Number(row.prize_second ?? 0),
+    prizeThird: Number(row.prize_third ?? 0),
+    maxSlots: Number(row.max_slots ?? 12),
+    filledSlots: Number(row.filled_slots ?? 0),
+    startTime: String(row.start_time),
+    rules: Array.isArray(row.rules) ? (row.rules as string[]) : [],
+    roomPublished: Boolean(row.room_published),
+    roomSecret: secret
+      ? {
+          roomId: String(secret.room_id),
+          roomPassword: String(secret.room_password),
+          revealAt: String(secret.reveal_at),
+          publishedAt: String(secret.published_at),
+          publishedBy: String(secret.published_by || ''),
+        }
+      : undefined,
+    prizesDistributed: Boolean(row.prizes_distributed),
+    createdBy: String(row.created_by || ''),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+function mapWalletRow(row: Record<string, unknown>): WalletTransaction {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    type: row.type as WalletTransaction['type'],
+    bucket: row.bucket as WalletTransaction['bucket'],
+    amount: Number(row.amount ?? 0),
+    currency: (row.currency as 'NPR' | 'BDT') || 'NPR',
+    provider: row.provider as PaymentProvider,
+    referenceId: row.reference_id ? String(row.reference_id) : undefined,
+    destination: row.destination ? String(row.destination) : undefined,
+    status: row.status as WalletTransaction['status'],
+    description: String(row.description || ''),
+    adminNote: row.admin_note ? String(row.admin_note) : undefined,
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
 }
 
 export function ArenaProvider({ children }: { children: React.ReactNode }) {
-  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [demoAdminEnabled, setDemoAdminEnabled] = useState(false);
 
@@ -206,9 +263,9 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
   const [adminUsers, setAdminUsers] = useState<UserProfile[]>(SEED_ADMIN_USERS);
   const [moderationLogs, setModerationLogs] = useState<ModerationLog[]>(SEED_MODERATION_LOGS);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [firebaseRole, setFirebaseRole] = useState<UserRole>('PLAYER');
+  const [backendRole, setBackendRole] = useState<UserRole>('PLAYER');
 
-  const isLiveFirebase = Boolean(authUser);
+  const isLiveBackend = Boolean(isSupabaseConfigured && authUser);
 
   const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -222,377 +279,290 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  // Boot connection test + Firebase Auth listener
-  useEffect(() => {
-    testFirestoreConnection();
+  const syncSupabaseData = useCallback(async (user: SupabaseAuthUser) => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
 
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
-      if (!user) {
-        setFirebaseRole('PLAYER');
-        setProfile(DEMO_USER_PROFILE);
-        setRosters(SEED_ROSTERS);
-        setRegistrations(SEED_REGISTRATIONS);
-        setLedger(SEED_LEDGER);
-        setNotifications(SEED_NOTIFICATIONS);
-        setAuthReady(true);
-        return;
+    const { data: profileData } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    let resolvedRole: UserRole =
+      user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+        ? 'SUPER_ADMIN'
+        : 'PLAYER';
+
+    if (profileData) {
+      const mapped = mapProfileRow(profileData as Record<string, unknown>);
+      resolvedRole = mapped.role;
+      setBackendRole(mapped.role);
+      setProfile(mapped);
+    } else {
+      setBackendRole(resolvedRole);
+    }
+
+    const [
+      tournamentsRes,
+      secretsRes,
+      rostersRes,
+      regsRes,
+      standingsRes,
+      chatRes,
+      ledgerRes,
+      notifsRes,
+    ] = await Promise.all([
+      supabase.from('tournaments').select('*').order('start_time', { ascending: true }),
+      supabase.from('tournament_room_secrets').select('*'),
+      supabase.from('rosters').select('*').eq('owner_id', user.id),
+      supabase.from('registrations').select('*'),
+      supabase.from('tournament_standings').select('*').order('rank', { ascending: true }),
+      supabase.from('lobby_messages').select('*').order('created_at', { ascending: true }),
+      supabase.from('wallet_transactions').select('*').order('created_at', { ascending: false }),
+      supabase
+        .from('notifications')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false }),
+    ]);
+
+    const secretMap = new Map<string, Record<string, unknown>>();
+    if (secretsRes.data) {
+      for (const s of secretsRes.data as Record<string, unknown>[]) {
+        secretMap.set(String(s.tournament_id), s);
       }
+    }
 
-      try {
-        const userRef = doc(db, 'users', user.uid);
-        const snap = await getDoc(userRef);
+    if (tournamentsRes.data && tournamentsRes.data.length > 0) {
+      setTournaments(
+        (tournamentsRes.data as Record<string, unknown>[]).map((row) =>
+          mapTournamentRow(row, secretMap.get(String(row.id)) || null)
+        )
+      );
+    }
 
-        if (!snap.exists()) {
-          const newProfilePayload = {
-            uid: user.uid,
-            fullName: user.displayName?.slice(0, 80) || 'FF Arena Player',
-            email: user.email || 'player@ffarena.np',
-            phone: '',
-            ffUid: '',
-            ign: '',
-            avatarUrl: user.photoURL || '/images/avatar-pro.jpg',
-            profileComplete: false,
-            accountStatus: 'ACTIVE',
-            role: 'PLAYER',
-            depositBalance: 0,
-            winningBalance: 0,
-            matchesPlayed: 0,
-            totalKills: 0,
-            booyahs: 0,
-            totalEarnings: 0,
-            region: 'NP',
-            language: 'en',
-            fcmEnabled: false,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          if (user.emailVerified) {
-            await setDoc(userRef, newProfilePayload);
-          }
-        }
+    if (rostersRes.data) {
+      setRosters(
+        (rostersRes.data as Record<string, unknown>[]).map((r) => ({
+          id: String(r.id),
+          ownerId: String(r.owner_id),
+          type: r.type as RosterPreset['type'],
+          teamName: String(r.team_name),
+          teamTag: String(r.team_tag),
+          members: Array.isArray(r.members) ? (r.members as RosterMember[]) : [],
+          createdAt: String(r.created_at),
+          updatedAt: String(r.updated_at),
+        }))
+      );
+    }
 
-        // Determine RBAC role from bootstrapped email or /admins/{uid}
-        if (user.email === BOOTSTRAPPED_ADMIN_EMAIL && user.emailVerified) {
-          setFirebaseRole('SUPER_ADMIN');
-        } else if (user.emailVerified) {
-          try {
-            const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-            if (adminSnap.exists()) {
-              setFirebaseRole((adminSnap.data().role as UserRole) || 'MODERATOR');
-            } else {
-              setFirebaseRole('PLAYER');
-            }
-          } catch {
-            setFirebaseRole('PLAYER');
-          }
-        }
-      } catch (err) {
-        console.error('Auth profile bootstrap warning:', err);
-      } finally {
+    if (regsRes.data) {
+      setRegistrations(
+        (regsRes.data as Record<string, unknown>[]).map((r) => ({
+          id: String(r.id),
+          tournamentId: String(r.tournament_id),
+          userId: String(r.user_id),
+          teamName: String(r.team_name),
+          teamTag: String(r.team_tag),
+          teamSize: r.team_size as TournamentRegistration['teamSize'],
+          members: Array.isArray(r.members) ? (r.members as RosterMember[]) : [],
+          entryFeePaid: Number(r.entry_fee_paid ?? 0),
+          status: r.status as TournamentRegistration['status'],
+          createdAt: String(r.created_at),
+        }))
+      );
+    }
+
+    if (standingsRes.data) {
+      const grouped: Record<string, TournamentStanding[]> = {};
+      for (const s of standingsRes.data as Record<string, unknown>[]) {
+        const tid = String(s.tournament_id);
+        grouped[tid] = grouped[tid] || [];
+        grouped[tid].push({
+          id: String(s.id),
+          tournamentId: tid,
+          userId: String(s.user_id),
+          teamName: String(s.team_name),
+          teamTag: String(s.team_tag),
+          rank: Number(s.rank ?? 1),
+          kills: Number(s.kills ?? 0),
+          placement: Number(s.placement ?? 1),
+          placementPoints: Number(s.placement_points ?? 0),
+          totalPoints: Number(s.total_points ?? 0),
+          prizeWon: Number(s.prize_won ?? 0),
+          updatedAt: String(s.updated_at || new Date().toISOString()),
+        });
+      }
+      setStandingsByTournament(grouped);
+    }
+
+    if (chatRes.data) {
+      const groupedChat: Record<string, LobbyChatMessage[]> = {};
+      for (const m of chatRes.data as Record<string, unknown>[]) {
+        const tid = String(m.tournament_id);
+        groupedChat[tid] = groupedChat[tid] || [];
+        groupedChat[tid].push({
+          id: String(m.id),
+          tournamentId: tid,
+          senderUid: String(m.sender_uid),
+          senderIgn: String(m.sender_ign),
+          teamTag: String(m.team_tag || 'FF'),
+          text: String(m.text),
+          isAdminAnnouncement: Boolean(m.is_admin_announcement),
+          createdAt: String(m.created_at),
+        });
+      }
+      setChatByTournament(groupedChat);
+    }
+
+    if (ledgerRes.data) {
+      setLedger((ledgerRes.data as Record<string, unknown>[]).map(mapWalletRow));
+    }
+
+    if (notifsRes.data) {
+      setNotifications(
+        (notifsRes.data as Record<string, unknown>[]).map((n) => ({
+          id: String(n.id),
+          userId: String(n.user_id),
+          category: n.category as NotificationItem['category'],
+          title: String(n.title),
+          body: String(n.body),
+          tournamentId: n.tournament_id ? String(n.tournament_id) : undefined,
+          read: Boolean(n.read),
+          createdAt: String(n.created_at),
+        }))
+      );
+    }
+
+    if (resolvedRole !== 'PLAYER') {
+      const [usersRes, modLogsRes] = await Promise.all([
+        supabase.from('profiles').select('*').order('created_at', { ascending: false }),
+        supabase.from('moderation_logs').select('*').order('created_at', { ascending: false }),
+      ]);
+      if (usersRes.data) {
+        setAdminUsers((usersRes.data as Record<string, unknown>[]).map(mapProfileRow));
+      }
+      if (modLogsRes.data) {
+        setModerationLogs(
+          (modLogsRes.data as Record<string, unknown>[]).map((m) => ({
+            id: String(m.id),
+            targetUserId: String(m.target_user_id),
+            targetIgn: String(m.target_ign),
+            targetFfUid: String(m.target_ff_uid),
+            action: m.action as ModerationAction,
+            reason: String(m.reason),
+            durationHours: Number(m.duration_hours ?? 0),
+            actorUid: String(m.actor_uid),
+            actorEmail: String(m.actor_email),
+            createdAt: String(m.created_at),
+          }))
+        );
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      const init = setTimeout(() => setAuthReady(true), 0);
+      return () => clearTimeout(init);
+    }
+
+    let active = true;
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      const user = data.session?.user ?? null;
+      setAuthUser(user);
+      if (user) {
+        syncSupabaseData(user).finally(() => {
+          if (active) setAuthReady(true);
+        });
+      } else {
         setAuthReady(true);
       }
     });
 
-    return () => unsub();
-  }, []);
-
-  // Real-time Firestore subscriptions when authenticated
-  useEffect(() => {
-    if (!authReady || !authUser) return;
-
-    const unsubs: Array<() => void> = [];
-
-    // 1. User Profile real-time listener (enforces live ACTIVE / ON_HOLD / SUSPENDED / BANNED checks)
-    const userPath = `users/${authUser.uid}`;
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'users', authUser.uid),
-        (snap) => {
-          if (snap.exists()) {
-            const d = snap.data();
-            setProfile({
-              uid: d.uid,
-              fullName: d.fullName,
-              email: d.email,
-              phone: d.phone || '',
-              ffUid: d.ffUid || '',
-              ign: d.ign || '',
-              avatarUrl: d.avatarUrl || '/images/avatar-pro.jpg',
-              profileComplete: Boolean(d.profileComplete),
-              accountStatus: d.accountStatus || 'ACTIVE',
-              statusReason: d.statusReason,
-              suspensionExpiresAt: d.suspensionExpiresAt,
-              role: d.role || 'PLAYER',
-              depositBalance: Number(d.depositBalance || 0),
-              winningBalance: Number(d.winningBalance || 0),
-              matchesPlayed: Number(d.matchesPlayed || 0),
-              totalKills: Number(d.totalKills || 0),
-              booyahs: Number(d.booyahs || 0),
-              totalEarnings: Number(d.totalEarnings || 0),
-              region: d.region || 'NP',
-              language: d.language || 'en',
-              fcmEnabled: Boolean(d.fcmEnabled),
-              createdAt: tsToIso(d.createdAt),
-              updatedAt: tsToIso(d.updatedAt),
-            });
-          }
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.GET, userPath);
-        }
-      )
-    );
-
-    // 2. Saved Rosters real-time listener
-    const rostersPath = `users/${authUser.uid}/rosters`;
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'users', authUser.uid, 'rosters'),
-        (snap) => {
-          const items: RosterPreset[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              ownerId: data.ownerId,
-              type: data.type,
-              teamName: data.teamName,
-              teamTag: data.teamTag,
-              members: data.members || [],
-              createdAt: tsToIso(data.createdAt),
-              updatedAt: tsToIso(data.updatedAt),
-            };
-          });
-          setRosters(items);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, rostersPath);
-        }
-      )
-    );
-
-    // 3. Real-time Notifications listener
-    const notifPath = `users/${authUser.uid}/notifications`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'users', authUser.uid, 'notifications'), orderBy('createdAt', 'desc')),
-        (snap) => {
-          const items: NotificationItem[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              userId: data.userId,
-              category: data.category,
-              title: data.title,
-              body: data.body,
-              read: Boolean(data.read),
-              tournamentId: data.tournamentId,
-              createdAt: tsToIso(data.createdAt),
-            };
-          });
-          setNotifications(items);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, notifPath);
-        }
-      )
-    );
-
-    // 4. Tournaments real-time catalog (merges Firestore tournaments if any exist, otherwise preserves demo seed)
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'tournaments'),
-        (snap) => {
-          if (!snap.empty) {
-            const liveList: Tournament[] = snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                title: data.title,
-                mode: data.mode,
-                teamSize: data.teamSize,
-                entryType: data.entryType,
-                map: data.map,
-                status: data.status,
-                region: data.region || 'NP',
-                entryFee: Number(data.entryFee || 0),
-                prizePool: Number(data.prizePool || 0),
-                perKillReward: Number(data.perKillReward || 0),
-                prizeFirst: Number(data.prizeFirst || 0),
-                prizeSecond: Number(data.prizeSecond || 0),
-                prizeThird: Number(data.prizeThird || 0),
-                maxSlots: Number(data.maxSlots || 12),
-                filledSlots: Number(data.filledSlots || 0),
-                startTime: tsToIso(data.startTime),
-                bannerUrl: data.bannerUrl || '/images/hero-bermuda.jpg',
-                rules: Array.isArray(data.rules) ? data.rules : [],
-                roomPublished: Boolean(data.roomPublished),
-                prizesDistributed: Boolean(data.prizesDistributed),
-                createdBy: data.createdBy || '',
-                createdAt: tsToIso(data.createdAt),
-                updatedAt: tsToIso(data.updatedAt),
-              };
-            });
-            setTournaments(liveList);
-          }
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'tournaments');
-        }
-      )
-    );
-
-    // 5. Wallet Ledger listener (strictly scoped by userId unless admin)
-    const ledgerQuery =
-      firebaseRole !== 'PLAYER'
-        ? query(collection(db, 'walletLedger'), orderBy('createdAt', 'desc'))
-        : query(
-            collection(db, 'walletLedger'),
-            where('userId', '==', authUser.uid),
-            orderBy('createdAt', 'desc')
-          );
-
-    unsubs.push(
-      onSnapshot(
-        ledgerQuery,
-        (snap) => {
-          const items: WalletTransaction[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              userId: data.userId,
-              type: data.type,
-              bucket: data.bucket,
-              amount: Number(data.amount || 0),
-              currency: data.currency || 'NPR',
-              provider: data.provider || 'SYSTEM',
-              referenceId: data.referenceId,
-              destination: data.destination,
-              status: data.status,
-              description: data.description,
-              adminNote: data.adminNote,
-              createdAt: tsToIso(data.createdAt),
-              updatedAt: tsToIso(data.updatedAt),
-            };
-          });
-          setLedger(items);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'walletLedger');
-        }
-      )
-    );
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      setAuthUser(user);
+      if (!user) {
+        setBackendRole('PLAYER');
+        setProfile(DEMO_USER_PROFILE);
+        setRosters(SEED_ROSTERS);
+        setTournaments(SEED_TOURNAMENTS);
+        setRegistrations(SEED_REGISTRATIONS);
+        setStandingsByTournament(SEED_STANDINGS);
+        setChatByTournament(SEED_CHAT);
+        setLedger(SEED_LEDGER);
+        setNotifications(SEED_NOTIFICATIONS);
+        setAdminUsers(SEED_ADMIN_USERS);
+        setModerationLogs(SEED_MODERATION_LOGS);
+        setAuthReady(true);
+      } else {
+        syncSupabaseData(user).finally(() => setAuthReady(true));
+      }
+    });
 
     return () => {
-      unsubs.forEach((fn) => fn());
+      active = false;
+      listener.subscription.unsubscribe();
     };
-  }, [authReady, authUser, firebaseRole]);
+  }, [syncSupabaseData]);
 
-  // Admin-only listeners when real admin is signed in
   useEffect(() => {
-    if (!authReady || !authUser || firebaseRole === 'PLAYER') return;
+    const supabase = getSupabaseClient();
+    if (!supabase || !authUser) return;
 
-    const unsubUsers = onSnapshot(
-      collection(db, 'users'),
-      (snap) => {
-        if (!snap.empty) {
-          setAdminUsers(
-            snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                uid: d.id,
-                fullName: data.fullName,
-                email: data.email,
-                phone: data.phone || '',
-                ffUid: data.ffUid || '',
-                ign: data.ign || '',
-                avatarUrl: data.avatarUrl || '/images/avatar-pro.jpg',
-                profileComplete: Boolean(data.profileComplete),
-                accountStatus: data.accountStatus || 'ACTIVE',
-                statusReason: data.statusReason,
-                suspensionExpiresAt: data.suspensionExpiresAt,
-                role: data.role || 'PLAYER',
-                depositBalance: Number(data.depositBalance || 0),
-                winningBalance: Number(data.winningBalance || 0),
-                matchesPlayed: Number(data.matchesPlayed || 0),
-                totalKills: Number(data.totalKills || 0),
-                booyahs: Number(data.booyahs || 0),
-                totalEarnings: Number(data.totalEarnings || 0),
-                region: data.region || 'NP',
-                language: data.language || 'en',
-                fcmEnabled: Boolean(data.fcmEnabled),
-                createdAt: tsToIso(data.createdAt),
-                updatedAt: tsToIso(data.updatedAt),
-              };
-            })
-          );
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'users');
-      }
-    );
-
-    const unsubLogs = onSnapshot(
-      query(collection(db, 'moderationLogs'), orderBy('createdAt', 'desc')),
-      (snap) => {
-        if (!snap.empty) {
-          setModerationLogs(
-            snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                targetUserId: data.targetUserId,
-                targetIgn: data.targetIgn || '',
-                targetFfUid: data.targetFfUid || '',
-                action: data.action,
-                reason: data.reason,
-                durationHours: Number(data.durationHours || 0),
-                actorUid: data.actorUid,
-                actorEmail: data.actorEmail,
-                createdAt: tsToIso(data.createdAt),
-              };
-            })
-          );
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'moderationLogs');
-      }
-    );
+    const channel = supabase
+      .channel('ff-arena-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tournaments' }, () => {
+        syncSupabaseData(authUser);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'wallet_transactions' }, () => {
+        syncSupabaseData(authUser);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, () => {
+        syncSupabaseData(authUser);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'lobby_messages' }, () => {
+        syncSupabaseData(authUser);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tournament_standings' }, () => {
+        syncSupabaseData(authUser);
+      })
+      .subscribe();
 
     return () => {
-      unsubUsers();
-      unsubLogs();
+      supabase.removeChannel(channel);
     };
-  }, [authReady, authUser, firebaseRole]);
+  }, [authUser, syncSupabaseData]);
 
   const effectiveRole: UserRole = useMemo(() => {
-    if (firebaseRole !== 'PLAYER') return firebaseRole;
-    if (demoAdminEnabled) return 'SUPER_ADMIN';
-    return 'PLAYER';
-  }, [firebaseRole, demoAdminEnabled]);
+    if (backendRole !== 'PLAYER') return backendRole;
+    return demoAdminEnabled ? 'SUPER_ADMIN' : 'PLAYER';
+  }, [backendRole, demoAdminEnabled]);
 
   const canAccessAdmin = effectiveRole !== 'PLAYER';
 
-  const effectiveAccountStatus = useMemo(
+  const effectiveAccountStatus: AccountStatus = useMemo(
     () => checkEffectiveAccountStatus(profile),
     [profile]
   );
 
-  // Auto-populated Solo Profile roster synced from user's primary FF UID & IGN
   const soloRoster: RosterPreset = useMemo(
     () => ({
       id: `solo_${profile.uid}`,
       ownerId: profile.uid,
       type: 'SOLO',
-      teamName: profile.ign || profile.fullName || 'Solo Striker',
+      teamName: profile.ign || profile.fullName,
       teamTag: (profile.ign || 'SOLO').slice(0, 4).toUpperCase(),
       members: [
         {
-          ign: profile.ign || 'Complete Profile',
-          ffUid: profile.ffUid || '',
           role: 'IGL',
+          ffUid: profile.ffUid,
+          ign: profile.ign,
         },
       ],
       createdAt: profile.createdAt,
@@ -606,71 +576,28 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
     [notifications]
   );
 
-  // Auth methods
   const loginWithGoogle = useCallback(async () => {
-    try {
-      await signInWithGoogle();
-      pushToast('success', 'Signed in with Google. Syncing live FF Arena profile.');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Google sign-in failed.';
-      pushToast('error', message);
-      throw err;
-    }
+    await signInWithGoogle();
+    pushToast('info', 'Redirecting to Google Sign-In via Supabase...');
   }, [pushToast]);
 
   const loginWithApple = useCallback(async () => {
-    try {
-      await signInWithApple();
-      pushToast('success', 'Signed in with Apple.');
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Apple sign-in unavailable.';
-      const friendly = raw.includes('operation-not-allowed')
-        ? 'Apple Sign-In requires enabling the Apple provider in Firebase Console → Authentication → Sign-in method.'
-        : raw;
-      pushToast('error', friendly);
-      throw err;
-    }
+    await signInWithApple();
+    pushToast('info', 'Redirecting to Apple Sign-In via Supabase...');
   }, [pushToast]);
 
   const loginWithEmail = useCallback(
     async (email: string, password: string) => {
-      try {
-        await signInWithEmail(email, password);
-        pushToast('success', 'Signed in with Email & Password.');
-      } catch (err) {
-        const raw = err instanceof Error ? err.message : 'Sign-in failed.';
-        const friendly = raw.includes('operation-not-allowed')
-          ? 'Enable Email/Password sign-in in Firebase Console → Authentication → Sign-in method.'
-          : raw;
-        pushToast('error', friendly);
-        throw err;
-      }
+      await signInWithEmail(email, password);
+      pushToast('success', 'Signed in to FF Arena.');
     },
     [pushToast]
   );
 
   const signupWithEmail = useCallback(
     async (email: string, password: string, fullName: string) => {
-      try {
-        const cred = await registerWithEmail(email, password);
-        setProfile((prev) => ({
-          ...prev,
-          uid: cred.user.uid,
-          email,
-          fullName: fullName.trim() || prev.fullName,
-        }));
-        pushToast(
-          'info',
-          'Account created! Please verify your email link to unlock protected Firestore writes.'
-        );
-      } catch (err) {
-        const raw = err instanceof Error ? err.message : 'Registration failed.';
-        const friendly = raw.includes('operation-not-allowed')
-          ? 'Enable Email/Password sign-in in Firebase Console → Authentication → Sign-in method.'
-          : raw;
-        pushToast('error', friendly);
-        throw err;
-      }
+      await registerWithEmail(email, password, fullName);
+      pushToast('success', 'Account created! Check your email to confirm your Supabase login.');
     },
     [pushToast]
   );
@@ -678,22 +605,15 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     await signOutUser();
     setDemoAdminEnabled(false);
-    pushToast('info', 'Signed out. Switched to preview lobby.');
+    pushToast('info', 'Signed out cleanly.');
   }, [pushToast]);
 
-  // Language & Region preferences
   const setLanguage = useCallback(
-    async (language: LanguageCode) => {
-      setProfile((prev) => ({ ...prev, language }));
-      if (authUser && authUser.emailVerified) {
-        try {
-          await updateDoc(doc(db, 'users', authUser.uid), {
-            language,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // Non-blocking preference sync
-        }
+    async (lang: LanguageCode) => {
+      setProfile((prev) => ({ ...prev, language: lang }));
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        await supabase.from('profiles').update({ language: lang }).eq('id', authUser.id);
       }
     },
     [authUser]
@@ -702,15 +622,9 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
   const setRegion = useCallback(
     async (region: RegionCode) => {
       setProfile((prev) => ({ ...prev, region }));
-      if (authUser && authUser.emailVerified) {
-        try {
-          await updateDoc(doc(db, 'users', authUser.uid), {
-            region,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // Non-blocking preference sync
-        }
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        await supabase.from('profiles').update({ region }).eq('id', authUser.id);
       }
     },
     [authUser]
@@ -724,12 +638,16 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       ign: string;
       avatarUrl: string;
     }) => {
-      const check = validateGamerProfileInput({
-        ...input,
+      const validation = validateGamerProfileInput({
+        fullName: input.fullName,
+        phone: input.phone,
+        ffUid: input.ffUid,
+        ign: input.ign,
         region: profile.region,
       });
-      if (!check.valid) {
-        return { ok: false, errors: check.errors };
+
+      if (!validation.valid) {
+        return { ok: false, errors: validation.errors };
       }
 
       const normalizedPhone = normalizePhoneForRegion(input.phone, profile.region);
@@ -739,32 +657,33 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
         phone: normalizedPhone,
         ffUid: input.ffUid.trim(),
         ign: input.ign.trim(),
-        avatarUrl: input.avatarUrl || '/images/avatar-pro.jpg',
+        avatarUrl: input.avatarUrl.trim() || '/images/avatar-pro.jpg',
         profileComplete: true,
         updatedAt: new Date().toISOString(),
       };
 
-      if (authUser && authUser.emailVerified) {
-        const path = `users/${authUser.uid}`;
-        try {
-          await updateDoc(doc(db, 'users', authUser.uid), {
-            fullName: updated.fullName,
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            full_name: updated.fullName,
             phone: updated.phone,
-            ffUid: updated.ffUid,
+            ff_uid: updated.ffUid,
             ign: updated.ign,
-            avatarUrl: updated.avatarUrl,
-            profileComplete: true,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
+            avatar_url: updated.avatarUrl,
+            profile_complete: true,
+          })
+          .eq('id', authUser.id);
+        if (error) {
+          pushToast('error', error.message);
+          return { ok: false };
         }
-      } else {
-        setProfile(updated);
-        setAdminUsers((prev) => prev.map((u) => (u.uid === updated.uid ? updated : u)));
       }
 
-      pushToast('success', 'Gamer Profile verified and saved.');
+      setProfile(updated);
+      setAdminUsers((prev) => prev.map((u) => (u.uid === updated.uid ? updated : u)));
+      pushToast('success', 'Gamer profile saved and verified.');
       return { ok: true };
     },
     [authUser, profile, pushToast]
@@ -772,23 +691,18 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
 
   const enableWebPush = useCallback(async () => {
     const res = await requestWebPushOptIn();
-    if (res.granted) {
+    if (res.permission === 'granted') {
       setProfile((prev) => ({ ...prev, fcmEnabled: true }));
-      if (authUser && authUser.emailVerified) {
-        await updateDoc(doc(db, 'users', authUser.uid), {
-          fcmEnabled: true,
-          updatedAt: serverTimestamp(),
-        }).catch(() => null);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        await supabase.from('profiles').update({ fcm_enabled: true }).eq('id', authUser.id);
       }
-      pushToast('success', res.message);
-    } else {
-      pushToast('info', res.message);
     }
+    pushToast(res.permission === 'granted' ? 'success' : 'info', res.message);
   }, [authUser, pushToast]);
 
-  // Roster CRUD
   const saveRoster = useCallback(
-    async (input: {
+    async (roster: {
       id?: string;
       type: 'DUO' | 'SQUAD';
       teamName: string;
@@ -796,70 +710,63 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       members: RosterMember[];
     }) => {
       if (effectiveAccountStatus !== 'ACTIVE') {
-        return { ok: false, error: 'Restricted accounts cannot create or edit rosters.' };
+        return { ok: false, error: 'Restricted accounts cannot modify rosters.' };
       }
-      const cleanName = input.teamName.trim();
-      const cleanTag = input.teamTag.trim().toUpperCase();
-      if (cleanName.length < 2 || cleanName.length > 48) {
-        return { ok: false, error: 'Team Name must be 2 to 48 characters.' };
+      if (!roster.teamName.trim() || !roster.teamTag.trim()) {
+        return { ok: false, error: 'Team name and tag are required.' };
       }
-      if (cleanTag.length < 2 || cleanTag.length > 8) {
-        return { ok: false, error: 'Team Tag must be 2 to 8 characters.' };
-      }
-      const minMembers = input.type === 'DUO' ? 2 : 4;
-      const validMembers = input.members.filter(
-        (m) => m.ign.trim().length >= 2 && /^\d{6,15}$/.test(m.ffUid.trim())
+
+      const requiredMain = roster.type === 'DUO' ? 2 : 4;
+      const validMembers = roster.members.filter(
+        (m) => m.ign.trim().length >= 2 && /^\d{8,12}$/.test(m.ffUid.trim())
       );
-      if (validMembers.length < minMembers) {
+      if (validMembers.length < requiredMain) {
         return {
           ok: false,
-          error: `${input.type} preset requires at least ${minMembers} players with valid numeric FF UIDs (6–15 digits).`,
+          error: `${roster.type} requires at least ${requiredMain} players with valid 8–12 digit Free Fire UIDs and IGNs.`,
         };
       }
 
-      const rosterId = input.id || `roster_${Date.now()}`;
-      const nowIso = new Date().toISOString();
-      const preset: RosterPreset = {
+      const now = new Date().toISOString();
+      const rosterId = roster.id || `rst_${Date.now().toString(36)}`;
+      const cleanedRoster: RosterPreset = {
         id: rosterId,
         ownerId: profile.uid,
-        type: input.type,
-        teamName: cleanName,
-        teamTag: cleanTag,
-        members: validMembers.slice(0, 5),
-        createdAt: nowIso,
-        updatedAt: nowIso,
+        type: roster.type,
+        teamName: roster.teamName.trim().slice(0, 48),
+        teamTag: roster.teamTag.trim().toUpperCase().slice(0, 6),
+        members: roster.members
+          .filter((m) => m.ign.trim() || m.ffUid.trim())
+          .map((m) => ({
+            role: m.role,
+            ffUid: m.ffUid.trim(),
+            ign: m.ign.trim(),
+          })),
+        createdAt: now,
+        updatedAt: now,
       };
 
-      if (authUser && authUser.emailVerified) {
-        const path = `users/${authUser.uid}/rosters/${rosterId}`;
-        try {
-          const ref = doc(db, 'users', authUser.uid, 'rosters', rosterId);
-          if (input.id) {
-            await updateDoc(ref, {
-              type: preset.type,
-              teamName: preset.teamName,
-              teamTag: preset.teamTag,
-              members: preset.members,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            await setDoc(ref, {
-              ...preset,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, path);
-        }
-      } else {
-        setRosters((prev) => {
-          const exists = prev.some((r) => r.id === rosterId);
-          return exists ? prev.map((r) => (r.id === rosterId ? preset : r)) : [preset, ...prev];
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase.from('rosters').upsert({
+          id: cleanedRoster.id,
+          owner_id: authUser.id,
+          type: cleanedRoster.type,
+          team_name: cleanedRoster.teamName,
+          team_tag: cleanedRoster.teamTag,
+          members: cleanedRoster.members,
+          updated_at: now,
         });
+        if (error) return { ok: false, error: error.message };
       }
 
-      pushToast('success', `${preset.teamName} [${preset.teamTag}] roster saved.`);
+      setRosters((prev) => {
+        const exists = prev.some((item) => item.id === rosterId);
+        return exists
+          ? prev.map((item) => (item.id === rosterId ? cleanedRoster : item))
+          : [cleanedRoster, ...prev];
+      });
+      pushToast('success', `${cleanedRoster.teamName} [${cleanedRoster.teamTag}] saved.`);
       return { ok: true };
     },
     [authUser, effectiveAccountStatus, profile.uid, pushToast]
@@ -867,124 +774,70 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
 
   const removeRoster = useCallback(
     async (rosterId: string) => {
-      if (authUser && authUser.emailVerified) {
-        const path = `users/${authUser.uid}/rosters/${rosterId}`;
-        try {
-          await deleteDoc(doc(db, 'users', authUser.uid, 'rosters', rosterId));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, path);
-        }
-      } else {
-        setRosters((prev) => prev.filter((r) => r.id !== rosterId));
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        await supabase.from('rosters').delete().eq('id', rosterId).eq('owner_id', authUser.id);
       }
-      pushToast('info', 'Roster preset removed.');
+      setRosters((prev) => prev.filter((item) => item.id !== rosterId));
+      pushToast('info', 'Saved roster deleted.');
     },
     [authUser, pushToast]
   );
 
-  // Tournament registration (atomic deduction + slot reservation)
   const joinTournament = useCallback(
     async (tournamentId: string, roster: RosterPreset) => {
-      const tournament = tournaments.find((item) => item.id === tournamentId);
+      const tournament = tournaments.find((t) => t.id === tournamentId);
       if (!tournament) return { ok: false, error: 'Tournament not found.' };
 
       const alreadyRegistered = registrations.some(
         (r) => r.tournamentId === tournamentId && r.userId === profile.uid && r.status === 'CONFIRMED'
       );
 
-      const eligibility = canJoinTournament({
+      const gate = canJoinTournament({
         profile,
         tournament,
         roster,
         alreadyRegistered,
       });
 
-      if (!eligibility.allowed) {
-        return { ok: false, error: eligibility.reason };
+      if (!gate.allowed) {
+        pushToast('error', gate.reason || 'Registration blocked.');
+        return { ok: false, error: gate.reason };
       }
 
-      const nowIso = new Date().toISOString();
-      const txId = `tx_ent_${Date.now()}`;
-      const reg: TournamentRegistration = {
-        id: profile.uid,
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase.rpc('rpc_join_tournament', {
+          p_tournament_id: tournamentId,
+          p_team_size: roster.type,
+          p_team_name: roster.teamName,
+          p_team_tag: roster.teamTag,
+          p_members: roster.members,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return { ok: false, error: error.message };
+        }
+        await syncSupabaseData(authUser);
+        pushToast('success', `Slot confirmed for ${tournament.title}!`);
+        return { ok: true };
+      }
+
+      const now = new Date().toISOString();
+      const newReg: TournamentRegistration = {
+        id: `reg_${Date.now().toString(36)}`,
         tournamentId,
         userId: profile.uid,
         teamName: roster.teamName,
         teamTag: roster.teamTag,
-        teamSize: tournament.teamSize,
+        teamSize: roster.type,
         members: roster.members,
         entryFeePaid: tournament.entryFee,
         status: 'CONFIRMED',
-        createdAt: nowIso,
+        createdAt: now,
       };
 
-      if (authUser && authUser.emailVerified) {
-        try {
-          await runTransaction(db, async (tx) => {
-            const trnRef = doc(db, 'tournaments', tournamentId);
-            const usrRef = doc(db, 'users', authUser.uid);
-            const regRef = doc(db, 'tournaments', tournamentId, 'registrations', authUser.uid);
-
-            const [trnSnap, usrSnap, existingReg] = await Promise.all([
-              tx.get(trnRef),
-              tx.get(usrRef),
-              tx.get(regRef),
-            ]);
-
-            if (!trnSnap.exists() || !usrSnap.exists()) {
-              throw new Error('Tournament or player profile not found in database.');
-            }
-            if (existingReg.exists()) {
-              throw new Error('Already registered for this tournament.');
-            }
-
-            const trnData = trnSnap.data();
-            const usrData = usrSnap.data();
-            if (usrData.accountStatus !== 'ACTIVE') {
-              throw new Error('Only ACTIVE accounts can register.');
-            }
-            if (trnData.filledSlots >= trnData.maxSlots) {
-              throw new Error('Tournament lobby is already full.');
-            }
-            if (trnData.entryFee > 0 && usrData.depositBalance < trnData.entryFee) {
-              throw new Error('Insufficient Deposit Balance.');
-            }
-
-            tx.set(regRef, {
-              ...reg,
-              createdAt: serverTimestamp(),
-            });
-            tx.update(trnRef, {
-              filledSlots: trnData.filledSlots + 1,
-              updatedAt: serverTimestamp(),
-            });
-            if (trnData.entryFee > 0) {
-              tx.update(usrRef, {
-                depositBalance: usrData.depositBalance - trnData.entryFee,
-                updatedAt: serverTimestamp(),
-              });
-              tx.set(doc(db, 'walletLedger', txId), {
-                id: txId,
-                userId: authUser.uid,
-                type: 'ENTRY_FEE',
-                bucket: 'DEPOSIT',
-                amount: trnData.entryFee,
-                currency: profile.region === 'NP' ? 'NPR' : 'BDT',
-                provider: 'SYSTEM',
-                referenceId: `ENT-${tournamentId.slice(0, 12).toUpperCase()}`,
-                status: 'COMPLETED',
-                description: `Entry fee — ${trnData.title}`,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournamentId}/registrations`);
-        }
-      }
-
-      // Update local state immediately for snappy UX & demo preview persistence
+      setRegistrations((prev) => [newReg, ...prev]);
       setTournaments((prev) =>
         prev.map((item) =>
           item.id === tournamentId
@@ -992,40 +845,41 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
             : item
         )
       );
-      setRegistrations((prev) => [reg, ...prev]);
 
       if (tournament.entryFee > 0) {
         setProfile((prev) => ({
           ...prev,
           depositBalance: Math.max(0, prev.depositBalance - tournament.entryFee),
         }));
-        const entryTx: WalletTransaction = {
-          id: txId,
-          userId: profile.uid,
-          type: 'ENTRY_FEE',
-          bucket: 'DEPOSIT',
-          amount: tournament.entryFee,
-          currency: profile.region === 'NP' ? 'NPR' : 'BDT',
-          provider: 'SYSTEM',
-          referenceId: `ENT-${tournamentId.slice(0, 12).toUpperCase()}`,
-          status: 'COMPLETED',
-          description: `Entry fee — ${tournament.title}`,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        setLedger((prev) => [entryTx, ...prev]);
+        setLedger((prev) => [
+          {
+            id: `tx_ent_${Date.now().toString(36)}`,
+            userId: profile.uid,
+            type: 'ENTRY_FEE',
+            bucket: 'DEPOSIT',
+            amount: tournament.entryFee,
+            currency: profile.region === 'BD' ? 'BDT' : 'NPR',
+            provider: 'SYSTEM',
+            status: 'COMPLETED',
+            referenceId: `ENT-${tournamentId.slice(0, 10).toUpperCase()}`,
+            description: `Entry fee — ${tournament.title}`,
+            createdAt: now,
+            updatedAt: now,
+          },
+          ...prev,
+        ]);
       }
 
       setNotifications((prev) => [
         {
-          id: `notif_${Date.now()}`,
+          id: `notif_${Date.now().toString(36)}`,
           userId: profile.uid,
           category: 'MATCH_REMINDER',
-          title: `Slot Confirmed: ${tournament.title}`,
-          body: `Registered as ${roster.teamName} [${roster.teamTag}]. Room ID & Password unlock 15 minutes before match start.`,
-          read: false,
+          title: 'Slot Confirmed',
+          body: `Registered for ${tournament.title} with ${roster.teamName}. Room ID unlocks 15 min before start.`,
           tournamentId,
-          createdAt: nowIso,
+          read: false,
+          createdAt: now,
         },
         ...prev,
       ]);
@@ -1033,50 +887,57 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       pushToast('success', `Slot confirmed for ${tournament.title}!`);
       return { ok: true };
     },
-    [authUser, profile, pushToast, registrations, tournaments]
+    [authUser, profile, pushToast, registrations, syncSupabaseData, tournaments]
   );
 
-  // Lobby Chat
   const sendLobbyMessage = useCallback(
     async (tournamentId: string, text: string, asAdmin = false) => {
-      const clean = text.trim();
-      if (!clean || clean.length > 400) return;
-
-      if (!asAdmin && effectiveAccountStatus !== 'ACTIVE') {
-        pushToast('error', 'Restricted accounts cannot send lobby messages.');
+      const cleaned = text.trim().slice(0, 400);
+      if (!cleaned) return;
+      if (effectiveAccountStatus !== 'ACTIVE' && !asAdmin) {
+        pushToast('error', 'Restricted accounts cannot post in match lobby chat.');
         return;
       }
 
-      const msgId = `msg_${Date.now()}`;
       const myReg = registrations.find(
-        (r) => r.tournamentId === tournamentId && r.userId === profile.uid
+        (r) => r.tournamentId === tournamentId && r.userId === profile.uid && r.status === 'CONFIRMED'
       );
-      const message: LobbyChatMessage = {
-        id: msgId,
+      if (!myReg && !asAdmin) {
+        pushToast('error', 'Join this match first to access lobby chat.');
+        return;
+      }
+
+      const msg: LobbyChatMessage = {
+        id: `msg_${Date.now().toString(36)}`,
         tournamentId,
         senderUid: profile.uid,
-        senderIgn: asAdmin ? 'HOST_ADMIN' : profile.ign || profile.fullName,
-        teamTag: asAdmin ? 'STAFF' : myReg?.teamTag || 'PLYR',
-        text: clean,
+        senderIgn: asAdmin ? 'Arena Host' : profile.ign || profile.fullName,
+        teamTag: asAdmin ? 'HOST' : myReg?.teamTag || 'FF',
+        text: cleaned,
         isAdminAnnouncement: asAdmin,
         createdAt: new Date().toISOString(),
       };
 
-      if (authUser && authUser.emailVerified) {
-        const path = `tournaments/${tournamentId}/chat/${msgId}`;
-        try {
-          await setDoc(doc(db, 'tournaments', tournamentId, 'chat', msgId), {
-            ...message,
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase.from('lobby_messages').insert({
+          id: msg.id,
+          tournament_id: tournamentId,
+          sender_uid: authUser.id,
+          sender_ign: msg.senderIgn,
+          team_tag: msg.teamTag,
+          text: msg.text,
+          is_admin_announcement: msg.isAdminAnnouncement,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
         }
       }
 
       setChatByTournament((prev) => ({
         ...prev,
-        [tournamentId]: [...(prev[tournamentId] || []), message],
+        [tournamentId]: [...(prev[tournamentId] || []), msg],
       }));
     },
     [authUser, effectiveAccountStatus, profile, pushToast, registrations]
@@ -1087,10 +948,13 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       setNotifications((prev) =>
         prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
       );
-      if (authUser && authUser.emailVerified) {
-        await updateDoc(doc(db, 'users', authUser.uid, 'notifications', notificationId), {
-          read: true,
-        }).catch(() => null);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        await supabase
+          .from('notifications')
+          .update({ read: true })
+          .eq('id', notificationId)
+          .eq('user_id', authUser.id);
       }
     },
     [authUser]
@@ -1098,183 +962,153 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
 
   const markAllNotificationsRead = useCallback(async () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-    if (authUser && authUser.emailVerified) {
-      const batch = writeBatch(db);
-      notifications
-        .filter((n) => !n.read)
-        .forEach((n) => {
-          batch.update(doc(db, 'users', authUser.uid, 'notifications', n.id), { read: true });
-        });
-      await batch.commit().catch(() => null);
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase
+        .from('notifications')
+        .update({ read: true })
+        .eq('user_id', authUser.id)
+        .eq('read', false);
     }
-  }, [authUser, notifications]);
+  }, [authUser]);
 
-  // Wallet Deposit (calls modular server-side API route handlers)
+  // Wallet: Manual Approval Top-Up (No External Gateway APIs)
   const submitDeposit = useCallback(
     async (input: {
       amount: number;
       provider: PaymentProvider;
-      mode: 'GATEWAY' | 'MANUAL_QR';
-      referenceId?: string;
+      referenceId: string;
+      senderNote?: string;
     }) => {
-      if (effectiveAccountStatus === 'BANNED' || effectiveAccountStatus === 'SUSPENDED') {
-        return { ok: false, message: 'Suspended or banned accounts cannot make deposits.' };
-      }
-
-      const routeMap: Record<string, string> = {
-        ESEWA: '/api/payments/esewa',
-        KHALTI: '/api/payments/khalti',
-        FONEPAY: '/api/payments/fonepay',
-        BKASH: '/api/payments/esewa',
-        NAGAD: '/api/payments/khalti',
-      };
-      const endpoint = routeMap[input.provider] || '/api/payments/esewa';
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          amount: input.amount,
-          userId: profile.uid,
-          region: profile.region,
-          customerName: profile.fullName,
-          customerEmail: profile.email,
-          mode: input.mode,
-          referenceId: input.referenceId,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        return { ok: false, message: data.error || 'Deposit initiation failed.' };
-      }
-
-      if (data.mode === 'MANUAL_QR_FALLBACK') {
+      if (effectiveAccountStatus !== 'ACTIVE') {
         return {
-          ok: true,
-          fallbackToManualQr: true,
-          message: data.message,
+          ok: false,
+          message: 'Deposits are disabled while your account is under moderation.',
+        };
+      }
+      if (!Number.isFinite(input.amount) || input.amount < 50 || input.amount > 100000) {
+        return { ok: false, message: 'Enter a valid amount between 50 and 100,000.' };
+      }
+
+      const ref = input.referenceId.trim();
+      if (ref.length < 4 || ref.length > 64) {
+        return {
+          ok: false,
+          message: 'Enter a valid transaction reference ID (4–64 characters) from your receipt.',
         };
       }
 
-      const txId = `tx_dep_${Date.now()}`;
-      const nowIso = new Date().toISOString();
-      const txRecord: WalletTransaction = {
-        id: txId,
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase.rpc('rpc_submit_manual_deposit', {
+          p_amount: Math.round(input.amount),
+          p_provider: input.provider,
+          p_reference_id: ref,
+          p_sender_note: input.senderNote?.trim() || null,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return { ok: false, message: error.message };
+        }
+        await syncSupabaseData(authUser);
+        const msg = `${input.provider} top-up submitted (Ref: ${ref}). Pending admin approval.`;
+        pushToast('success', msg);
+        return { ok: true, message: msg };
+      }
+
+      const now = new Date().toISOString();
+      const senderSuffix = input.senderNote?.trim()
+        ? ` · From: ${input.senderNote.trim().slice(0, 60)}`
+        : '';
+      const tx: WalletTransaction = {
+        id: `tx_dep_${Date.now().toString(36)}`,
         userId: profile.uid,
         type: 'DEPOSIT',
         bucket: 'DEPOSIT',
-        amount: input.amount,
-        currency: profile.region === 'NP' ? 'NPR' : 'BDT',
+        amount: Math.round(input.amount),
+        currency: profile.region === 'BD' ? 'BDT' : 'NPR',
         provider: input.provider,
-        referenceId: data.referenceId || data.transactionUuid,
         status: 'PENDING',
-        description:
-          input.mode === 'MANUAL_QR'
-            ? `Manual QR Deposit (${input.provider} Ref: ${data.referenceId})`
-            : `${input.provider} Gateway Checkout`,
-        createdAt: nowIso,
-        updatedAt: nowIso,
+        referenceId: ref,
+        description: `Manual Top-Up (${input.provider} Ref: ${ref})${senderSuffix}`,
+        createdAt: now,
+        updatedAt: now,
       };
 
-      if (authUser && authUser.emailVerified) {
-        try {
-          await setDoc(doc(db, 'walletLedger', txId), {
-            ...txRecord,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `walletLedger/${txId}`);
-        }
-      } else {
-        setLedger((prev) => [txRecord, ...prev]);
-      }
-
-      pushToast('success', data.message || 'Deposit submitted for verification.');
-      return {
-        ok: true,
-        message: data.message || 'Deposit request logged.',
-        checkoutUrl: data.paymentUrl || data.redirectUrl || data.checkoutUrl,
-      };
+      setLedger((prev) => [tx, ...prev]);
+      const msg = `${input.provider} top-up submitted (Ref: ${ref}). Pending admin approval.`;
+      pushToast('success', msg);
+      return { ok: true, message: msg };
     },
-    [authUser, effectiveAccountStatus, profile, pushToast]
+    [authUser, effectiveAccountStatus, profile, pushToast, syncSupabaseData]
   );
 
-  // Wallet Withdrawal
+  // Wallet: Manual Approval Withdrawal Request
   const requestWithdrawal = useCallback(
     async (input: { amount: number; provider: PaymentProvider; destination: string }) => {
       if (effectiveAccountStatus !== 'ACTIVE') {
         return {
           ok: false,
-          error: `Withdrawals are frozen while account status is ${effectiveAccountStatus.replace('_', ' ')}.`,
+          error:
+            effectiveAccountStatus === 'ON_HOLD'
+              ? 'Withdrawals are frozen while your account is ON HOLD.'
+              : 'Account is restricted from withdrawals.',
         };
       }
-      if (input.amount < 200) {
-        return { ok: false, error: 'Minimum withdrawal amount is रू 200.' };
+      if (!Number.isFinite(input.amount) || input.amount < 200) {
+        return { ok: false, error: 'Minimum withdrawal is NPR 200.' };
       }
       if (input.amount > profile.winningBalance) {
-        return { ok: false, error: 'Withdrawal amount exceeds your Winning Balance.' };
+        return { ok: false, error: 'Insufficient Winning Balance.' };
       }
-      if (input.destination.trim().length < 5) {
-        return { ok: false, error: 'Provide a valid eSewa ID, Khalti ID, or Bank/Fonepay detail.' };
+      if (input.destination.trim().length < 4) {
+        return { ok: false, error: 'Enter a valid eSewa/Khalti ID or Bank/Fonepay account.' };
       }
 
-      const txId = `tx_wd_${Date.now()}`;
-      const nowIso = new Date().toISOString();
-      const txRecord: WalletTransaction = {
-        id: txId,
+      const supabase = getSupabaseClient();
+      if (supabase && authUser) {
+        const { error } = await supabase.rpc('rpc_request_withdrawal', {
+          p_amount: Math.round(input.amount),
+          p_provider: input.provider,
+          p_destination: input.destination.trim(),
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return { ok: false, error: error.message };
+        }
+        await syncSupabaseData(authUser);
+        pushToast('success', 'Withdrawal request submitted for manual admin payout approval.');
+        return { ok: true };
+      }
+
+      const now = new Date().toISOString();
+      const tx: WalletTransaction = {
+        id: `tx_wd_${Date.now().toString(36)}`,
         userId: profile.uid,
         type: 'WITHDRAWAL',
         bucket: 'WINNING',
-        amount: input.amount,
-        currency: profile.region === 'NP' ? 'NPR' : 'BDT',
+        amount: Math.round(input.amount),
+        currency: profile.region === 'BD' ? 'BDT' : 'NPR',
         provider: input.provider,
-        destination: input.destination.trim(),
-        referenceId: `WD-${Date.now().toString().slice(-6)}`,
         status: 'PENDING',
-        description: `Winning Balance Withdrawal to ${input.provider}`,
-        createdAt: nowIso,
-        updatedAt: nowIso,
+        destination: input.destination.trim(),
+        description: `Manual Payout Request to ${input.provider} (${input.destination.trim()})`,
+        createdAt: now,
+        updatedAt: now,
       };
 
-      if (authUser && authUser.emailVerified) {
-        try {
-          await runTransaction(db, async (tx) => {
-            const usrRef = doc(db, 'users', authUser.uid);
-            const usrSnap = await tx.get(usrRef);
-            if (!usrSnap.exists()) throw new Error('Profile missing.');
-            const curWin = Number(usrSnap.data().winningBalance || 0);
-            if (curWin < input.amount) throw new Error('Insufficient Winning Balance.');
-            tx.update(usrRef, {
-              winningBalance: curWin - input.amount,
-              updatedAt: serverTimestamp(),
-            });
-            tx.set(doc(db, 'walletLedger', txId), {
-              ...txRecord,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `walletLedger/${txId}`);
-        }
-      } else {
-        setProfile((prev) => ({
-          ...prev,
-          winningBalance: Math.max(0, prev.winningBalance - input.amount),
-        }));
-        setLedger((prev) => [txRecord, ...prev]);
-      }
-
-      pushToast('success', 'Withdrawal request submitted. Pending admin payout.');
+      setProfile((prev) => ({
+        ...prev,
+        winningBalance: Math.max(0, prev.winningBalance - tx.amount),
+      }));
+      setLedger((prev) => [tx, ...prev]);
+      pushToast('success', 'Withdrawal request submitted for manual admin payout approval.');
       return { ok: true };
     },
-    [authUser, effectiveAccountStatus, profile, pushToast]
+    [authUser, effectiveAccountStatus, profile, pushToast, syncSupabaseData]
   );
 
-  // =========================================================================
-  // ADMIN ACTIONS (RBAC PROTECTED)
-  // =========================================================================
+  // Admin: Create / Edit Tournament
   const adminSaveTournament = useCallback(
     async (
       data: Omit<
@@ -1284,70 +1118,101 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       existingId?: string
     ) => {
       if (!canAccessAdmin) return;
-      const nowIso = new Date().toISOString();
-      const id = existingId || `trn_${Date.now()}`;
-      const existingTrn = tournaments.find((item) => item.id === id);
+      const now = new Date().toISOString();
+      const id = existingId || `trn_${Date.now().toString(36)}`;
+      const existing = tournaments.find((t) => t.id === existingId);
 
       const fullTournament: Tournament = {
         ...data,
         id,
-        filledSlots: existingTrn?.filledSlots ?? 0,
-        roomPublished: existingTrn?.roomPublished ?? false,
-        prizesDistributed: existingTrn?.prizesDistributed ?? false,
-        createdBy: existingTrn?.createdBy ?? profile.uid,
-        createdAt: existingTrn?.createdAt ?? nowIso,
-        updatedAt: nowIso,
-        roomSecret: existingTrn?.roomSecret,
+        filledSlots: existing?.filledSlots ?? 0,
+        roomPublished: existing?.roomPublished ?? false,
+        roomSecret: existing?.roomSecret,
+        prizesDistributed: existing?.prizesDistributed ?? false,
+        createdBy: existing?.createdBy ?? profile.uid,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
       };
 
-      if (authUser && firebaseRole !== 'PLAYER') {
-        try {
-          const ref = doc(db, 'tournaments', id);
-          const { roomSecret: _unusedSecret, ...publicTournament } = fullTournament;
-          void _unusedSecret;
-          const payload = {
-            ...publicTournament,
-            startTime: Timestamp.fromDate(new Date(fullTournament.startTime)),
-            createdAt: existingTrn ? Timestamp.fromDate(new Date(existingTrn.createdAt)) : serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          await setDoc(ref, payload, { merge: Boolean(existingId) });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `tournaments/${id}`);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.from('tournaments').upsert({
+          id: fullTournament.id,
+          title: fullTournament.title,
+          banner_url: fullTournament.bannerUrl,
+          mode: fullTournament.mode,
+          team_size: fullTournament.teamSize,
+          entry_type: fullTournament.entryType,
+          map: fullTournament.map,
+          status: fullTournament.status,
+          entry_fee: fullTournament.entryFee,
+          prize_pool: fullTournament.prizePool,
+          per_kill_reward: fullTournament.perKillReward,
+          prize_first: fullTournament.prizeFirst,
+          prize_second: fullTournament.prizeSecond,
+          prize_third: fullTournament.prizeThird,
+          max_slots: fullTournament.maxSlots,
+          filled_slots: fullTournament.filledSlots,
+          start_time: fullTournament.startTime,
+          rules: fullTournament.rules,
+          room_published: fullTournament.roomPublished,
+          prizes_distributed: fullTournament.prizesDistributed,
+          region: fullTournament.region,
+          created_by: authUser.id,
+          updated_at: now,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
         }
+        await syncSupabaseData(authUser);
+      } else {
+        setTournaments((prev) =>
+          existingId
+            ? prev.map((t) => (t.id === existingId ? fullTournament : t))
+            : [fullTournament, ...prev]
+        );
       }
 
-      setTournaments((prev) => {
-        const exists = prev.some((item) => item.id === id);
-        return exists
-          ? prev.map((item) => (item.id === id ? fullTournament : item))
-          : [fullTournament, ...prev];
-      });
-      pushToast('success', existingId ? 'Tournament updated.' : 'Tournament created and published.');
+      pushToast('success', existingId ? 'Tournament updated.' : 'Tournament created & published.');
     },
-    [authUser, canAccessAdmin, firebaseRole, profile.uid, pushToast, tournaments]
+    [authUser, backendRole, canAccessAdmin, profile.uid, pushToast, syncSupabaseData, tournaments]
   );
 
   const adminCancelTournament = useCallback(
     async (tournamentId: string) => {
       if (!canAccessAdmin) return;
-      const trn = tournaments.find((item) => item.id === tournamentId);
-      if (!trn || trn.status === 'CANCELLED') return;
+      const tournament = tournaments.find((t) => t.id === tournamentId);
+      if (!tournament) return;
 
-      const nowIso = new Date().toISOString();
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.rpc('rpc_admin_cancel_tournament', {
+          p_tournament_id: tournamentId,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
+        }
+        await syncSupabaseData(authUser);
+        pushToast('info', `${tournament.title} cancelled with automatic entry-fee refunds.`);
+        return;
+      }
+
+      const now = new Date().toISOString();
       setTournaments((prev) =>
-        prev.map((item) => (item.id === tournamentId ? { ...item, status: 'CANCELLED', updatedAt: nowIso } : item))
+        prev.map((t) => (t.id === tournamentId ? { ...t, status: 'CANCELLED', updatedAt: now } : t))
       );
 
-      // Auto-refund registered user entry fees
-      const affectedRegs = registrations.filter(
-        (r) => r.tournamentId === tournamentId && r.status === 'CONFIRMED' && r.entryFeePaid > 0
+      const affected = registrations.filter(
+        (r) => r.tournamentId === tournamentId && r.status === 'CONFIRMED'
       );
-      if (affectedRegs.length > 0) {
-        setRegistrations((prev) =>
-          prev.map((r) => (r.tournamentId === tournamentId ? { ...r, status: 'REFUNDED' } : r))
-        );
-        affectedRegs.forEach((reg) => {
+      setRegistrations((prev) =>
+        prev.map((r) => (r.tournamentId === tournamentId ? { ...r, status: 'REFUNDED' } : r))
+      );
+
+      for (const reg of affected) {
+        if (reg.entryFeePaid > 0) {
           if (reg.userId === profile.uid) {
             setProfile((prev) => ({
               ...prev,
@@ -1356,110 +1221,109 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
           }
           setLedger((prev) => [
             {
-              id: `tx_ref_${Date.now()}_${reg.userId.slice(0, 4)}`,
+              id: `tx_ref_${Date.now().toString(36)}`,
               userId: reg.userId,
               type: 'REFUND',
               bucket: 'DEPOSIT',
               amount: reg.entryFeePaid,
               currency: 'NPR',
               provider: 'SYSTEM',
-              referenceId: `REF-${tournamentId.slice(0, 10).toUpperCase()}`,
               status: 'COMPLETED',
-              description: `Auto-refund — Cancelled: ${trn.title}`,
-              createdAt: nowIso,
-              updatedAt: nowIso,
+              referenceId: `REF-${tournamentId.slice(0, 8).toUpperCase()}`,
+              description: `Auto-refund — ${tournament.title} cancelled`,
+              createdAt: now,
+              updatedAt: now,
             },
             ...prev,
           ]);
-        });
+        }
       }
 
-      if (authUser && firebaseRole !== 'PLAYER') {
-        await updateDoc(doc(db, 'tournaments', tournamentId), {
-          status: 'CANCELLED',
-          updatedAt: serverTimestamp(),
-        }).catch(() => null);
-      }
-
-      pushToast(
-        'info',
-        `Tournament cancelled. ${affectedRegs.length} paid registration(s) auto-refunded.`
-      );
+      pushToast('info', `${tournament.title} cancelled with automatic refunds.`);
     },
-    [authUser, canAccessAdmin, firebaseRole, profile.uid, pushToast, registrations, tournaments]
+    [authUser, backendRole, canAccessAdmin, profile.uid, pushToast, registrations, syncSupabaseData, tournaments]
   );
 
   const adminDeleteTournament = useCallback(
     async (tournamentId: string) => {
       if (!canAccessAdmin) return;
-      if (authUser && firebaseRole !== 'PLAYER') {
-        await deleteDoc(doc(db, 'tournaments', tournamentId)).catch(() => null);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.from('tournaments').delete().eq('id', tournamentId);
+        if (error) {
+          pushToast('error', error.message);
+          return;
+        }
+        await syncSupabaseData(authUser);
+      } else {
+        setTournaments((prev) => prev.filter((t) => t.id !== tournamentId));
       }
-      setTournaments((prev) => prev.filter((item) => item.id !== tournamentId));
       pushToast('info', 'Tournament deleted.');
     },
-    [authUser, canAccessAdmin, firebaseRole, pushToast]
+    [authUser, backendRole, canAccessAdmin, pushToast, syncSupabaseData]
   );
 
   const adminPublishRoom = useCallback(
     async (tournamentId: string, roomId: string, roomPassword: string) => {
       if (!canAccessAdmin) return;
-      const trn = tournaments.find((item) => item.id === tournamentId);
-      if (!trn) return;
+      const tournament = tournaments.find((t) => t.id === tournamentId);
+      if (!tournament) return;
 
-      const revealAtIso = new Date(Date.parse(trn.startTime) - ROOM_REVEAL_LEAD_MS).toISOString();
-      const nowIso = new Date().toISOString();
-      const secret: TournamentRoomSecret = {
-        roomId: roomId.trim(),
-        roomPassword: roomPassword.trim(),
-        revealAt: revealAtIso,
-        publishedAt: nowIso,
-        publishedBy: profile.uid,
-      };
-
-      if (authUser && firebaseRole !== 'PLAYER') {
-        try {
-          const batch = writeBatch(db);
-          batch.set(doc(db, 'tournaments', tournamentId, 'secrets', 'room'), {
-            ...secret,
-            revealAt: Timestamp.fromDate(new Date(revealAtIso)),
-            publishedAt: serverTimestamp(),
-          });
-          batch.update(doc(db, 'tournaments', tournamentId), {
-            roomPublished: true,
-            updatedAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournamentId}/secrets/room`);
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.rpc('rpc_admin_publish_room', {
+          p_tournament_id: tournamentId,
+          p_room_id: roomId.trim(),
+          p_room_password: roomPassword.trim(),
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
         }
+        await syncSupabaseData(authUser);
+        pushToast('success', 'Room ID & Password published and broadcast to registered players.');
+        return;
       }
 
+      const revealAt = new Date(
+        new Date(tournament.startTime).getTime() - ROOM_REVEAL_LEAD_MS
+      ).toISOString();
+      const now = new Date().toISOString();
+
       setTournaments((prev) =>
-        prev.map((item) =>
-          item.id === tournamentId
-            ? { ...item, roomPublished: true, roomSecret: secret, updatedAt: nowIso }
-            : item
+        prev.map((t) =>
+          t.id === tournamentId
+            ? {
+                ...t,
+                roomPublished: true,
+                roomSecret: {
+                  roomId: roomId.trim(),
+                  roomPassword: roomPassword.trim(),
+                  revealAt,
+                  publishedAt: now,
+                  publishedBy: profile.uid,
+                },
+              }
+            : t
         )
       );
 
       setNotifications((prev) => [
         {
-          id: `notif_room_${Date.now()}`,
+          id: `notif_room_${Date.now().toString(36)}`,
           userId: profile.uid,
           category: 'ROOM_PUBLISHED',
-          title: `Room ID Published: ${trn.title}`,
-          body: 'Custom room credentials have been broadcast. Eligible registered players can unlock them 15 minutes before match start.',
-          read: false,
+          title: `Room ID Published — ${tournament.title}`,
+          body: 'Custom Room credentials are ready in My Matches (unlocks 15 min before start).',
           tournamentId,
-          createdAt: nowIso,
+          read: false,
+          createdAt: now,
         },
         ...prev,
       ]);
-
-      pushToast('success', `Room ID ${secret.roomId} broadcast to registered participants.`);
+      pushToast('success', 'Room ID & Password published and broadcast to registered players.');
     },
-    [authUser, canAccessAdmin, firebaseRole, profile.uid, pushToast, tournaments]
+    [authUser, backendRole, canAccessAdmin, profile.uid, pushToast, syncSupabaseData, tournaments]
   );
 
   const adminSubmitResultsAndDistribute = useCallback(
@@ -1469,189 +1333,157 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       distributePrizes: boolean
     ) => {
       if (!canAccessAdmin) return;
-      const trn = tournaments.find((item) => item.id === tournamentId);
-      if (!trn) return;
+      const tournament = tournaments.find((t) => t.id === tournamentId);
+      if (!tournament) return;
 
-      const nowIso = new Date().toISOString();
       const computed = computeStandingsAndPrizes(
-        rows.map((r) => ({
-          id: r.userId,
+        rows.map((r, idx) => ({
+          id: `std_${tournamentId}_${r.userId || idx}`,
           tournamentId,
           ...r,
         })),
-        trn,
-        nowIso
+        tournament
       );
 
-      setStandingsByTournament((prev) => ({
-        ...prev,
-        [tournamentId]: computed,
-      }));
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.rpc('rpc_admin_distribute_results', {
+          p_tournament_id: tournamentId,
+          p_standings: computed,
+          p_distribute: distributePrizes,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
+        }
+        await syncSupabaseData(authUser);
+        pushToast(
+          'success',
+          distributePrizes
+            ? 'Standings published & prizes credited to winners.'
+            : 'Live leaderboard updated.'
+        );
+        return;
+      }
 
-      if (distributePrizes && !trn.prizesDistributed) {
+      const now = new Date().toISOString();
+      setStandingsByTournament((prev) => ({ ...prev, [tournamentId]: computed }));
+
+      if (distributePrizes) {
         setTournaments((prev) =>
-          prev.map((item) =>
-            item.id === tournamentId
-              ? { ...item, status: 'COMPLETED', prizesDistributed: true, updatedAt: nowIso }
-              : item
+          prev.map((t) =>
+            t.id === tournamentId
+              ? { ...t, status: 'COMPLETED', prizesDistributed: true, updatedAt: now }
+              : t
           )
         );
 
-        computed.forEach((standing) => {
-          if (standing.prizeWon > 0) {
-            if (standing.userId === profile.uid) {
-              setProfile((prev) => ({
-                ...prev,
-                winningBalance: prev.winningBalance + standing.prizeWon,
-                totalEarnings: prev.totalEarnings + standing.prizeWon,
-                matchesPlayed: prev.matchesPlayed + 1,
-                totalKills: prev.totalKills + standing.kills,
-                booyahs: prev.booyahs + (standing.placement === 1 ? 1 : 0),
-              }));
-              setNotifications((prev) => [
-                {
-                  id: `notif_prz_${Date.now()}_${standing.rank}`,
-                  userId: profile.uid,
-                  category: 'PRIZE_CREDITED',
-                  title: `Prize Credited: रू ${standing.prizeWon.toLocaleString('en-IN')}`,
-                  body: `Rank #${standing.rank} (${standing.kills} kills) in ${trn.title}. Credited to Winning Balance.`,
-                  read: false,
-                  tournamentId,
-                  createdAt: nowIso,
-                },
-                ...prev,
-              ]);
-            }
-            setAdminUsers((prev) =>
-              prev.map((u) =>
-                u.uid === standing.userId
-                  ? {
-                      ...u,
-                      winningBalance: u.winningBalance + standing.prizeWon,
-                      totalEarnings: u.totalEarnings + standing.prizeWon,
-                      matchesPlayed: u.matchesPlayed + 1,
-                      totalKills: u.totalKills + standing.kills,
-                      booyahs: u.booyahs + (standing.placement === 1 ? 1 : 0),
-                    }
-                  : u
-              )
-            );
+        for (const row of computed) {
+          if (row.userId === profile.uid) {
+            setProfile((prev) => ({
+              ...prev,
+              matchesPlayed: prev.matchesPlayed + 1,
+              totalKills: prev.totalKills + row.kills,
+              booyahs: prev.booyahs + (row.placement === 1 ? 1 : 0),
+              winningBalance: prev.winningBalance + row.prizeWon,
+              totalEarnings: prev.totalEarnings + row.prizeWon,
+            }));
+          }
+          if (row.prizeWon > 0) {
             setLedger((prev) => [
               {
-                id: `tx_prz_${Date.now()}_${standing.rank}`,
-                userId: standing.userId,
+                id: `tx_prz_${Date.now().toString(36)}_${row.rank}`,
+                userId: row.userId,
                 type: 'PRIZE_CREDIT',
                 bucket: 'WINNING',
-                amount: standing.prizeWon,
+                amount: row.prizeWon,
                 currency: 'NPR',
                 provider: 'SYSTEM',
-                referenceId: `PRZ-${tournamentId.slice(0, 8).toUpperCase()}-R${standing.rank}`,
                 status: 'COMPLETED',
-                description: `Rank #${standing.rank} + ${standing.kills} kills — ${trn.title}`,
-                createdAt: nowIso,
-                updatedAt: nowIso,
+                referenceId: `PRZ-${tournamentId.slice(0, 8).toUpperCase()}`,
+                description: `Rank #${row.rank} (${row.kills} kills) — ${tournament.title}`,
+                createdAt: now,
+                updatedAt: now,
               },
               ...prev,
             ]);
           }
-        });
-      }
-
-      if (authUser && firebaseRole !== 'PLAYER') {
-        try {
-          const batch = writeBatch(db);
-          computed.forEach((row) => {
-            batch.set(doc(db, 'tournaments', tournamentId, 'standings', row.id), {
-              ...row,
-              updatedAt: serverTimestamp(),
-            });
-          });
-          if (distributePrizes) {
-            batch.update(doc(db, 'tournaments', tournamentId), {
-              status: 'COMPLETED',
-              prizesDistributed: true,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournamentId}/standings`);
         }
       }
 
       pushToast(
         'success',
         distributePrizes
-          ? `Standings finalized and prizes distributed to ${computed.filter((c) => c.prizeWon > 0).length} winners.`
-          : 'Live standings updated.'
+          ? 'Standings published & prizes credited to winners.'
+          : 'Live leaderboard updated.'
       );
     },
-    [authUser, canAccessAdmin, firebaseRole, profile.uid, pushToast, tournaments]
+    [authUser, backendRole, canAccessAdmin, profile.uid, pushToast, syncSupabaseData, tournaments]
   );
 
+  // Admin: Approve / Reject Manual Top-Ups & Withdrawals
   const adminReviewWalletTx = useCallback(
     async (txId: string, decision: 'APPROVED' | 'REJECTED', adminNote: string) => {
       if (!canAccessAdmin) return;
       const tx = ledger.find((item) => item.id === txId);
       if (!tx || tx.status !== 'PENDING') return;
 
-      const nowIso = new Date().toISOString();
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.rpc('rpc_admin_review_wallet_tx', {
+          p_tx_id: txId,
+          p_decision: decision,
+          p_admin_note: adminNote.trim(),
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
+        }
+        await syncSupabaseData(authUser);
+        pushToast('success', `Transaction ${decision.toLowerCase()}.`);
+        return;
+      }
+
+      const now = new Date().toISOString();
       setLedger((prev) =>
         prev.map((item) =>
-          item.id === txId ? { ...item, status: decision, adminNote: adminNote.trim(), updatedAt: nowIso } : item
+          item.id === txId
+            ? {
+                ...item,
+                status: decision,
+                adminNote: adminNote.trim() || undefined,
+                updatedAt: now,
+              }
+            : item
         )
       );
 
-      // Balance settlement
-      if (tx.type === 'DEPOSIT' && decision === 'APPROVED') {
-        if (tx.userId === profile.uid) {
-          setProfile((prev) => ({ ...prev, depositBalance: prev.depositBalance + tx.amount }));
-        }
-        setAdminUsers((prev) =>
-          prev.map((u) => (u.uid === tx.userId ? { ...u, depositBalance: u.depositBalance + tx.amount } : u))
-        );
-      } else if (tx.type === 'WITHDRAWAL' && decision === 'REJECTED') {
-        // Refund held winning balance back to user
-        if (tx.userId === profile.uid) {
-          setProfile((prev) => ({ ...prev, winningBalance: prev.winningBalance + tx.amount }));
-        }
-        setAdminUsers((prev) =>
-          prev.map((u) => (u.uid === tx.userId ? { ...u, winningBalance: u.winningBalance + tx.amount } : u))
-        );
+      if (tx.type === 'DEPOSIT' && decision === 'APPROVED' && tx.userId === profile.uid) {
+        setProfile((prev) => ({ ...prev, depositBalance: prev.depositBalance + tx.amount }));
+      }
+      if (tx.type === 'WITHDRAWAL' && decision === 'REJECTED' && tx.userId === profile.uid) {
+        setProfile((prev) => ({ ...prev, winningBalance: prev.winningBalance + tx.amount }));
       }
 
-      if (tx.userId === profile.uid) {
-        setNotifications((prev) => [
-          {
-            id: `notif_wal_${Date.now()}`,
-            userId: profile.uid,
-            category: 'WALLET_UPDATE',
-            title: `${tx.type === 'DEPOSIT' ? 'Deposit' : 'Withdrawal'} ${decision}`,
-            body: `${tx.provider} request for रू ${tx.amount.toLocaleString('en-IN')} was ${decision.toLowerCase()}.${adminNote ? ` Note: ${adminNote}` : ''}`,
-            read: false,
-            createdAt: nowIso,
-          },
-          ...prev,
-        ]);
-      }
+      setNotifications((prev) => [
+        {
+          id: `notif_wal_${Date.now().toString(36)}`,
+          userId: tx.userId,
+          category: 'WALLET_UPDATE',
+          title: `${tx.type === 'DEPOSIT' ? 'Top-Up' : 'Withdrawal'} ${decision}`,
+          body: `${tx.provider} ${tx.currency} ${tx.amount} ${decision.toLowerCase()}. ${adminNote.trim()}`,
+          read: false,
+          createdAt: now,
+        },
+        ...prev,
+      ]);
 
-      if (authUser && firebaseRole !== 'PLAYER') {
-        try {
-          await updateDoc(doc(db, 'walletLedger', txId), {
-            status: decision,
-            adminNote: adminNote.trim(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `walletLedger/${txId}`);
-        }
-      }
-
-      pushToast('success', `Transaction ${tx.referenceId || tx.id} marked ${decision}.`);
+      pushToast('success', `Transaction ${decision.toLowerCase()}.`);
     },
-    [authUser, canAccessAdmin, firebaseRole, ledger, profile.uid, pushToast]
+    [authUser, backendRole, canAccessAdmin, ledger, profile.uid, pushToast, syncSupabaseData]
   );
 
+  // Admin: Anti-Cheat Moderation
   const adminModerateUser = useCallback(
     async (input: {
       targetUserId: string;
@@ -1660,140 +1492,144 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
       durationHours?: number;
     }) => {
       if (!canAccessAdmin) return;
-      const target = adminUsers.find((u) => u.uid === input.targetUserId);
-      if (!target) return;
-      if (input.reason.trim().length < 4) {
-        pushToast('error', 'Moderation reason is mandatory (min 4 characters).');
+      if (input.reason.trim().length < 3) {
+        pushToast('error', 'A moderation reason is mandatory.');
         return;
       }
 
-      const nowIso = new Date().toISOString();
-      const statusMap: Record<ModerationAction, AccountStatus> = {
-        HOLD: 'ON_HOLD',
-        SUSPEND: 'SUSPENDED',
-        BAN: 'BANNED',
-        RESTORE: 'ACTIVE',
-        WARNING: target.accountStatus,
-      };
-      const nextStatus = statusMap[input.action];
-      const durationHours = input.action === 'SUSPEND' ? input.durationHours || 24 : 0;
-      const suspensionExpiresAt =
-        input.action === 'SUSPEND'
-          ? new Date(Date.now() + durationHours * 3600 * 1000).toISOString()
-          : '';
+      const supabase = getSupabaseClient();
+      if (supabase && authUser && backendRole !== 'PLAYER') {
+        const { error } = await supabase.rpc('rpc_admin_moderate_user', {
+          p_target_user_id: input.targetUserId,
+          p_action: input.action,
+          p_reason: input.reason.trim(),
+          p_duration_hours: input.durationHours ?? 0,
+        });
+        if (error) {
+          pushToast('error', error.message);
+          return;
+        }
+        await syncSupabaseData(authUser);
+        pushToast('info', `Moderation action (${input.action}) recorded.`);
+        return;
+      }
 
-      const logEntry: ModerationLog = {
-        id: `mod_${Date.now()}`,
-        targetUserId: target.uid,
-        targetIgn: target.ign || target.fullName,
-        targetFfUid: target.ffUid || 'UNSET',
-        action: input.action,
-        reason: input.reason.trim(),
-        durationHours,
-        actorUid: profile.uid,
-        actorEmail: profile.email,
-        createdAt: nowIso,
+      const now = new Date();
+      let nextStatus: AccountStatus = 'ACTIVE';
+      let expiresAt: string | undefined = undefined;
+      if (input.action === 'HOLD') nextStatus = 'ON_HOLD';
+      if (input.action === 'SUSPEND') {
+        nextStatus = 'SUSPENDED';
+        expiresAt = new Date(
+          now.getTime() + (input.durationHours ?? 24) * 3_600_000
+        ).toISOString();
+      }
+      if (input.action === 'BAN') nextStatus = 'BANNED';
+
+      const target =
+        adminUsers.find((u) => u.uid === input.targetUserId) ||
+        (profile.uid === input.targetUserId ? profile : null);
+      if (!target) return;
+
+      if (input.action === 'WARNING') {
+        nextStatus = target.accountStatus;
+      }
+
+      const updatedTarget: UserProfile = {
+        ...target,
+        accountStatus: nextStatus,
+        suspensionExpiresAt: expiresAt,
+        statusReason: input.action === 'RESTORE' ? undefined : input.reason.trim(),
+        updatedAt: now.toISOString(),
       };
 
       setAdminUsers((prev) =>
-        prev.map((u) =>
-          u.uid === target.uid
-            ? {
-                ...u,
-                accountStatus: nextStatus,
-                statusReason: input.action === 'RESTORE' ? '' : input.reason.trim(),
-                suspensionExpiresAt,
-                updatedAt: nowIso,
-              }
-            : u
-        )
+        prev.map((u) => (u.uid === input.targetUserId ? updatedTarget : u))
       );
-
-      if (target.uid === profile.uid) {
-        setProfile((prev) => ({
-          ...prev,
-          accountStatus: nextStatus,
-          statusReason: input.action === 'RESTORE' ? '' : input.reason.trim(),
-          suspensionExpiresAt,
-          updatedAt: nowIso,
-        }));
-        setNotifications((prev) => [
-          {
-            id: `notif_mod_${Date.now()}`,
-            userId: profile.uid,
-            category: 'MODERATION',
-            title: `Account Status Updated: ${nextStatus.replace('_', ' ')}`,
-            body: input.reason.trim(),
-            read: false,
-            createdAt: nowIso,
-          },
-          ...prev,
-        ]);
+      if (profile.uid === input.targetUserId) {
+        setProfile(updatedTarget);
       }
 
-      setModerationLogs((prev) => [logEntry, ...prev]);
+      setModerationLogs((prev) => [
+        {
+          id: `mod_${Date.now().toString(36)}`,
+          targetUserId: target.uid,
+          targetIgn: target.ign || target.fullName,
+          targetFfUid: target.ffUid,
+          action: input.action,
+          reason: input.reason.trim(),
+          durationHours: input.durationHours ?? 0,
+          actorUid: profile.uid,
+          actorEmail: profile.email,
+          createdAt: now.toISOString(),
+        },
+        ...prev,
+      ]);
 
-      if (authUser && firebaseRole !== 'PLAYER') {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'users', target.uid), {
-            accountStatus: nextStatus,
-            statusReason: input.action === 'RESTORE' ? '' : input.reason.trim(),
-            suspensionExpiresAt,
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'moderationLogs', logEntry.id), {
-            ...logEntry,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `moderationLogs/${logEntry.id}`);
-        }
-      }
-
-      pushToast('success', `${target.ign || target.fullName} updated to ${nextStatus.replace('_', ' ')}.`);
+      pushToast('info', `${target.ign || target.fullName} status updated to ${nextStatus}.`);
     },
-    [adminUsers, authUser, canAccessAdmin, firebaseRole, profile, pushToast]
+    [adminUsers, authUser, backendRole, canAccessAdmin, profile, pushToast, syncSupabaseData]
   );
 
-  const adminSeedFirestoreDemo = useCallback(async () => {
-    if (!authUser || firebaseRole === 'PLAYER') {
-      pushToast('info', 'Demo data is already active locally. Sign in as Admin to push seed data to Firestore.');
+  // Admin: Seed Nepali Free Fire Tournaments into Supabase
+  const adminSeedDemoData = useCallback(async () => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !authUser || backendRole === 'PLAYER') {
+      pushToast(
+        'info',
+        'Demo tournaments are active locally. Connect Supabase and sign in as Admin to seed Postgres.'
+      );
       return;
     }
-    try {
-      const batch = writeBatch(db);
-      SEED_TOURNAMENTS.forEach((trn) => {
-        const { roomSecret: _unusedSecret, ...publicTrn } = trn;
-        void _unusedSecret;
-        const payload = {
-          ...publicTrn,
-          startTime: Timestamp.fromDate(new Date(trn.startTime)),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        batch.set(doc(db, 'tournaments', trn.id), payload);
 
-        if (trn.roomSecret) {
-          batch.set(doc(db, 'tournaments', trn.id, 'secrets', 'room'), {
-            ...trn.roomSecret,
-            revealAt: Timestamp.fromDate(new Date(trn.roomSecret.revealAt)),
-            publishedAt: serverTimestamp(),
-          });
-        }
+    for (const item of SEED_TOURNAMENTS) {
+      const { error } = await supabase.from('tournaments').upsert({
+        id: item.id,
+        title: item.title,
+        banner_url: item.bannerUrl,
+        mode: item.mode,
+        team_size: item.teamSize,
+        entry_type: item.entryType,
+        map: item.map,
+        status: item.status,
+        entry_fee: item.entryFee,
+        prize_pool: item.prizePool,
+        per_kill_reward: item.perKillReward,
+        prize_first: item.prizeFirst,
+        prize_second: item.prizeSecond,
+        prize_third: item.prizeThird,
+        max_slots: item.maxSlots,
+        filled_slots: item.filledSlots,
+        start_time: item.startTime,
+        rules: item.rules,
+        room_published: item.roomPublished,
+        prizes_distributed: item.prizesDistributed,
+        region: item.region,
+        created_by: authUser.id,
       });
-      await batch.commit();
-      pushToast('success', 'Seeded Nepali Free Fire tournaments to live Cloud Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'tournaments');
+      if (error) {
+        pushToast('error', error.message);
+        return;
+      }
+      if (item.roomSecret) {
+        await supabase.from('tournament_room_secrets').upsert({
+          tournament_id: item.id,
+          room_id: item.roomSecret.roomId,
+          room_password: item.roomSecret.roomPassword,
+          reveal_at: item.roomSecret.revealAt,
+          published_by: authUser.id,
+        });
+      }
     }
-  }, [authUser, firebaseRole, pushToast]);
+
+    await syncSupabaseData(authUser);
+    pushToast('success', 'Seeded Nepali Free Fire tournaments to Supabase PostgreSQL.');
+  }, [authUser, backendRole, pushToast, syncSupabaseData]);
 
   const value: ArenaContextValue = {
     authUser,
     authReady,
-    isLiveFirebase,
+    isLiveBackend,
     demoAdminEnabled,
     setDemoAdminEnabled,
     effectiveRole,
@@ -1838,7 +1674,7 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
     adminSubmitResultsAndDistribute,
     adminReviewWalletTx,
     adminModerateUser,
-    adminSeedFirestoreDemo,
+    adminSeedDemoData,
   };
 
   return <ArenaContext.Provider value={value}>{children}</ArenaContext.Provider>;
@@ -1846,8 +1682,6 @@ export function ArenaProvider({ children }: { children: React.ReactNode }) {
 
 export function useArena() {
   const ctx = useContext(ArenaContext);
-  if (!ctx) {
-    throw new Error('useArena must be used within ArenaProvider');
-  }
+  if (!ctx) throw new Error('useArena must be used within ArenaProvider');
   return ctx;
 }

@@ -31,7 +31,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
       try {
         const parsed = JSON.parse(this.state.message);
         if (parsed?.error) {
-          displayMessage = `Firestore access notice (${parsed.operationType || 'operation'}): ${parsed.error}`;
+          displayMessage = `Access notice (${parsed.operationType || 'operation'}): ${parsed.error}`;
         }
       } catch {
         // Plain error message

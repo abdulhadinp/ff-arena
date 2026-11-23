@@ -12,7 +12,6 @@ export interface RegionConfig {
     id: PaymentProvider;
     name: string;
     shortLabel: string;
-    endpoint: string;
     accentHex: string;
     qrAccountLabel: string;
     qrMerchantId: string;
@@ -21,6 +20,10 @@ export interface RegionConfig {
   }[];
   exchangeRateFromNPR: number;
 }
+
+const ESEWA_TRANSFER_ID = process.env.NEXT_PUBLIC_ESEWA_ID?.trim() || '9801122334';
+const KHALTI_TRANSFER_ID = process.env.NEXT_PUBLIC_KHALTI_ID?.trim() || 'khalti@ffarena.np';
+const FONEPAY_TRANSFER_ID = process.env.NEXT_PUBLIC_FONEPAY_ID?.trim() || 'FP-NP-8841209';
 
 export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
   NP: {
@@ -36,22 +39,20 @@ export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
       {
         id: 'ESEWA',
         name: 'eSewa',
-        shortLabel: 'eSewa Wallet',
-        endpoint: '/api/payments/esewa',
+        shortLabel: 'eSewa Transfer',
         accentHex: '#60BB46',
-        qrAccountLabel: 'FF Arena Nepal (eSewa Merchant)',
-        qrMerchantId: '9801122334',
+        qrAccountLabel: 'FF Arena Nepal (eSewa)',
+        qrMerchantId: ESEWA_TRANSFER_ID,
         minDeposit: 50,
         minWithdrawal: 200,
       },
       {
         id: 'KHALTI',
         name: 'Khalti',
-        shortLabel: 'Khalti Digital',
-        endpoint: '/api/payments/khalti',
+        shortLabel: 'Khalti Transfer',
         accentHex: '#5C2D91',
         qrAccountLabel: 'FF Arena Esports Pvt. Ltd.',
-        qrMerchantId: 'khalti@ffarena.np',
+        qrMerchantId: KHALTI_TRANSFER_ID,
         minDeposit: 50,
         minWithdrawal: 200,
       },
@@ -59,10 +60,9 @@ export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
         id: 'FONEPAY',
         name: 'Fonepay',
         shortLabel: 'Fonepay / Bank QR',
-        endpoint: '/api/payments/fonepay',
         accentHex: '#D92D20',
-        qrAccountLabel: 'FF Arena Nepal — Nabil Bank QR',
-        qrMerchantId: 'FP-NP-8841209',
+        qrAccountLabel: 'FF Arena Nepal — Bank / Fonepay QR',
+        qrMerchantId: FONEPAY_TRANSFER_ID,
         minDeposit: 100,
         minWithdrawal: 500,
       },
@@ -81,8 +81,7 @@ export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
       {
         id: 'BKASH',
         name: 'bKash',
-        shortLabel: 'bKash Merchant',
-        endpoint: '/api/payments/esewa',
+        shortLabel: 'bKash Transfer',
         accentHex: '#E2136E',
         qrAccountLabel: 'FF Arena BD (bKash)',
         qrMerchantId: '01700112233',
@@ -92,8 +91,7 @@ export const REGION_CONFIGS: Record<RegionCode, RegionConfig> = {
       {
         id: 'NAGAD',
         name: 'Nagad',
-        shortLabel: 'Nagad Pay',
-        endpoint: '/api/payments/khalti',
+        shortLabel: 'Nagad Transfer',
         accentHex: '#F26522',
         qrAccountLabel: 'FF Arena BD (Nagad)',
         qrMerchantId: '01800445566',
@@ -153,7 +151,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     battleRoyale: 'Battle Royale',
     clashSquad: 'Clash Squad',
     heroTitle: 'Nepal Free Fire Championship Lobby',
-    heroSubtitle: 'Verified custom rooms, instant NPR prize settlements via eSewa, Khalti & Fonepay, and strict anti-cheat moderation.',
+    heroSubtitle: 'Verified custom rooms, admin-approved NPR top-ups & payouts via eSewa, Khalti & Fonepay, and strict anti-cheat moderation.',
   },
   ne: {
     brand: 'FF Arena',
@@ -182,7 +180,7 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
     battleRoyale: 'ब्याटल रोयाल',
     clashSquad: 'क्ल्यास स्क्वाड',
     heroTitle: 'नेपाल फ्री फायर च्याम्पियनशिप लबी',
-    heroSubtitle: 'प्रमाणित कस्टम रुम, इसेवा, खल्ती र फोनपे मार्फत तुरुन्तै रू पुरस्कार भुक्तानी र कडा एन्टी-चिट निगरानी।',
+    heroSubtitle: 'प्रमाणित कस्टम रुम, इसेवा, खल्ती र फोनपे मार्फत प्रमाणित रू टप-अप र भुक्तानी तथा कडा एन्टी-चिट निगरानी।',
   },
 };
 
